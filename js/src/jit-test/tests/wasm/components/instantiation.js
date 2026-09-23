@@ -500,3 +500,24 @@ assertErrorMessage(() => {
   const instance = new WebAssembly.ComponentInstance(component, { echo() {} });
   assertEq(Object.getPrototypeOf(instance), WebAssembly.ComponentInstance.prototype);
 }
+
+// Core modules in components never get JS builtins, even if requested. Imports
+// that look like builtins are satisfied by the component like any other.
+{
+  const i = new WebAssembly.ComponentInstance(
+    new WebAssembly.Component(wasmTextToBinary(`
+      (component
+        (core module $M
+          (func (export "length") (param externref) (result i32) i32.const 42)
+        )
+        (core instance $A (instantiate $M))
+        (core module $Test
+          (import "wasm:js-string" "length" (func (param externref) (result i32)))
+          (func (export "test") (result i32) ref.null extern call 0)
+        )
+        (core instance (instantiate $Test (with "wasm:js-string" (instance $A))))
+      )
+    `), { builtins: ["js-string"] }),
+  );
+  assertEq(wasmComponentCoreInstanceExports(i, 1).test(), 42);
+}

@@ -111,7 +111,23 @@ uint32_t wasm::ObservedCPUFeatures() {
 #endif
 }
 
-bool FeatureOptions::init(JSContext* cx, HandleValue val) {
+bool BuiltinModuleIds::forESM(JSContext* cx, BuiltinModuleIds* builtins) {
+  builtins->jsString = true;
+  builtins->jsStringConstants = true;
+  UniqueChars ns = DuplicateString(cx, "wasm:js/string-constants");
+  if (!ns) {
+    return false;
+  }
+  builtins->jsStringConstantsNamespace =
+      cx->new_<ShareableChars>(std::move(ns));
+  return !!builtins->jsStringConstantsNamespace;
+}
+
+bool FeatureOptions::initForESM(JSContext* cx) {
+  return BuiltinModuleIds::forESM(cx, &coreBuiltins);
+}
+
+bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
   if (val.isNullOrUndefined()) {
     return true;
   }
@@ -132,12 +148,14 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
 
     this->disableOptimizingCompiler = JS::ToBoolean(disableOptimizingCompiler);
 
-    RootedValue mozIntGemm(cx);
-    if (!JS_GetProperty(cx, obj, "mozIntGemm", &mozIntGemm)) {
-      return false;
-    }
+    if (MozIntGemmAvailable(cx)) {
+      RootedValue mozIntGemm(cx);
+      if (!JS_GetProperty(cx, obj, "mozIntGemm", &mozIntGemm)) {
+        return false;
+      }
 
-    this->mozIntGemm = JS::ToBoolean(mozIntGemm);
+      this->coreBuiltins.intGemm = JS::ToBoolean(mozIntGemm);
+    }
   } else {
     MOZ_ASSERT(!this->disableOptimizingCompiler);
   }
@@ -150,9 +168,9 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
   }
 
   if (importedStringConstants.isNullOrUndefined()) {
-    this->jsStringConstants = false;
+    this->coreBuiltins.jsStringConstants = false;
   } else {
-    this->jsStringConstants = true;
+    this->coreBuiltins.jsStringConstants = true;
 
     RootedString importedStringConstantsString(
         cx, JS::ToString(cx, importedStringConstants));
@@ -166,9 +184,9 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
       return false;
     }
 
-    this->jsStringConstantsNamespace =
+    this->coreBuiltins.jsStringConstantsNamespace =
         cx->new_<ShareableChars>(std::move(jsStringConstantsNamespace));
-    if (!this->jsStringConstantsNamespace) {
+    if (!this->coreBuiltins.jsStringConstantsNamespace) {
       return false;
     }
   }
@@ -209,16 +227,24 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
       }
 
       // You cannot request the same builtin twice
-      if (this->jsStringBuiltins && jsStringBuiltins) {
+      if (this->coreBuiltins.jsString && jsStringBuiltins) {
         JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
                                  JSMSG_WASM_DUPLICATE_BUILTIN);
         return false;
       }
-      this->jsStringBuiltins = jsStringBuiltins;
+      this->coreBuiltins.jsString = jsStringBuiltins;
     }
   }
 
   return true;
+}
+
+void FeatureOptions::filterToLayer(bool isComponent) {
+  this->isComponent = isComponent;
+  if (isComponent) {
+    // Core module builtins are not allowed inside of a component.
+    coreBuiltins = BuiltinModuleIds();
+  }
 }
 
 FeatureArgs FeatureArgs::build(JSContext* cx, const FeatureOptions& options) {
@@ -242,17 +268,12 @@ FeatureArgs FeatureArgs::build(JSContext* cx, const FeatureOptions& options) {
     // theoretically could allow a builtin module to import another builtin
     // module, but we'd need to find a way to prevent cycles. For now just
     // disable this.
-    MOZ_ASSERT(!options.jsStringBuiltins);
-    MOZ_ASSERT(!options.jsStringConstants);
-    MOZ_ASSERT(!options.mozIntGemm);
+    MOZ_ASSERT(options.coreBuiltins.hasNone());
+  } else if (options.isComponent) {
+    MOZ_ASSERT(options.coreBuiltins.hasNone());
   } else {
     // Enable builtin modules that have been selected by the user.
-    features.builtinModules.jsString = options.jsStringBuiltins;
-    features.builtinModules.jsStringConstants = options.jsStringConstants;
-    features.builtinModules.jsStringConstantsNamespace =
-        options.jsStringConstantsNamespace;
-    features.builtinModules.intGemm =
-        MozIntGemmAvailable(cx) && options.mozIntGemm;
+    features.builtinModules = options.coreBuiltins;
   }
 
   return features;

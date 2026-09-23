@@ -644,17 +644,7 @@ JS_PUBLIC_API JS::SharedWasmCompileArgs JS::BuildCompileArgsForESM(
   CHECK_THREAD(cx);
 
   FeatureOptions featureOptions;
-  // Step 4 (reordered). Let builtinSetNames be « "js-string" ».
-  featureOptions.jsStringBuiltins = true;
-  // Step 5 (reordered). Let importedStringModule be "wasm:js/string-constants".
-  featureOptions.jsStringConstants = true;
-  UniqueChars ns = DuplicateString(cx, "wasm:js/string-constants");
-  if (!ns) {
-    return nullptr;
-  }
-  featureOptions.jsStringConstantsNamespace =
-      cx->new_<ShareableChars>(std::move(ns));
-  if (!featureOptions.jsStringConstantsNamespace) {
+  if (!featureOptions.initForESM(cx)) {
     return nullptr;
   }
 
@@ -2567,7 +2557,7 @@ bool WasmModuleObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   FeatureOptions options;
-  if (!options.init(cx, callArgs.get(1))) {
+  if (!options.initFromValue(cx, callArgs.get(1))) {
     return false;
   }
 
@@ -2763,9 +2753,10 @@ bool WasmComponentObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   FeatureOptions options;
-  if (!options.init(cx, callArgs.get(1))) {
+  if (!options.initFromValue(cx, callArgs.get(1))) {
     return false;
   }
+  options.filterToLayer(/*isComponent=*/true);
 
   SharedCompileArgs compileArgs =
       InitCompileArgs(cx, options, "WebAssembly.Component");
@@ -5955,6 +5946,7 @@ struct CompileBufferTask : PromiseHelperTask {
   bool init(JSContext* cx, FeatureOptions options, const char* introducer) {
 #ifdef ENABLE_WASM_COMPONENTS
     isComponent = IsComponentBytecode(cx, bytecode.source());
+    options.filterToLayer(isComponent);
 #endif
     compileArgs = InitCompileArgs(cx, options, introducer);
     if (!compileArgs) {
@@ -6062,7 +6054,7 @@ static bool WebAssembly_compile(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   FeatureOptions options;
-  if (!options.init(cx, callArgs.get(1))) {
+  if (!options.initFromValue(cx, callArgs.get(1))) {
     return RejectWithPendingException(cx, promise, callArgs);
   }
 
@@ -6172,7 +6164,7 @@ static bool WebAssembly_instantiate(JSContext* cx, unsigned argc, Value* vp) {
     }
 
     FeatureOptions options;
-    if (!options.init(cx, featureOptions)) {
+    if (!options.initFromValue(cx, featureOptions)) {
       return RejectWithPendingException(cx, promise, callArgs);
     }
 
@@ -6207,7 +6199,7 @@ static bool WebAssembly_validate(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   FeatureOptions options;
-  if (!options.init(cx, callArgs.get(1))) {
+  if (!options.initFromValue(cx, callArgs.get(1))) {
     return false;
   }
 
@@ -6768,7 +6760,7 @@ static bool ResolveResponse(JSContext* cx, Handle<Value> responsePromise,
                                        : "WebAssembly.compileStreaming";
 
   FeatureOptions options;
-  if (!options.init(cx, featureOptions)) {
+  if (!options.initFromValue(cx, featureOptions)) {
     return false;
   }
 

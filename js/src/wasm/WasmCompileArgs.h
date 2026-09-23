@@ -83,14 +83,25 @@ class Tiers {
   Tier* end() { return t_ + n_; }
 };
 
+// The builtin modules available as imports to this core module. This defaults
+// to none enabled.
 struct BuiltinModuleIds {
   BuiltinModuleIds() = default;
 
+  // Enable the i8vecmul builtin module.
   bool selfTest = false;
+  // Whether we enable the mozIntGemm builtin module. Only available with
+  // `IsSimdPrivilegedContext`.
   bool intGemm = false;
+  // Enable JS String builtins for this module.
   bool jsString = false;
+  // Enable imported string constants for this module, only available if the
+  // feature is also enabled.
   bool jsStringConstants = false;
   SharedChars jsStringConstantsNamespace;
+
+  // Get the default enabled builtins for ESM integration.
+  [[nodiscard]] static bool forESM(JSContext* cx, BuiltinModuleIds* builtins);
 
   bool hasNone() const {
     return !selfTest && !intGemm && !jsString && !jsStringConstants;
@@ -98,36 +109,41 @@ struct BuiltinModuleIds {
 };
 
 // Describes per-compilation settings that are controlled by an options bag
-// passed to compilation and validation functions. (Nonstandard extension
-// available under prefs.)
-
+// passed to compilation and validation functions. This is used by module and
+// component compilation.
 struct FeatureOptions {
   FeatureOptions()
       : disableOptimizingCompiler(false),
-        mozIntGemm(false),
         isBuiltinModule(false),
-        jsStringBuiltins(false),
-        jsStringConstants(false) {}
+        isComponent(false) {}
 
   // Whether we should try to disable our optimizing compiler. Only available
   // with `IsSimdPrivilegedContext`.
   bool disableOptimizingCompiler;
-  // Whether we enable the mozIntGemm builtin module. Only available with
-  // `IsSimdPrivilegedContext`.
-  bool mozIntGemm;
 
   // Enables builtin module opcodes, only set in WasmBuiltinModule.cpp.
   bool isBuiltinModule;
 
-  // Enable JS String builtins for this module.
-  bool jsStringBuiltins;
-  // Enable imported string constants for this module, only available if the
-  // feature is also enabled.
-  bool jsStringConstants;
-  SharedChars jsStringConstantsNamespace;
+  // Whether we are compiling a module within a component. If true then core
+  // builtins are all disabled.
+  bool isComponent;
 
-  // Parse the compile options bag.
-  [[nodiscard]] bool init(JSContext* cx, HandleValue val);
+  // The builtins enabled for core modules.
+  BuiltinModuleIds coreBuiltins;
+
+  // Parse the compile options bag. This may be before we've decoded the
+  // 'layer' field of the binary to know if this is a module or component, and
+  // so we parse options for both.
+  [[nodiscard]] bool initFromValue(JSContext* cx, HandleValue val);
+
+  // Set the default options for compiling in ESM. This may be before we've
+  // decoded the 'layer' field of the binary to know if this is a module or
+  // component, and so we enable options for both.
+  [[nodiscard]] bool initForESM(JSContext* cx);
+
+  // Once we've decoded the 'layer' field, filter the options to only those
+  // that are valid for either a module or a component.
+  void filterToLayer(bool isComponent);
 };
 
 // Describes the features that control wasm compilation.
