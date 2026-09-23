@@ -106,6 +106,7 @@ struct FeatureOptions {
       : disableOptimizingCompiler(false),
         mozIntGemm(false),
         isBuiltinModule(false),
+        isComponent(false),
         jsStringBuiltins(false),
         jsStringConstants(false) {}
 
@@ -119,6 +120,11 @@ struct FeatureOptions {
   // Enables builtin module opcodes, only set in WasmBuiltinModule.cpp.
   bool isBuiltinModule;
 
+  // Whether we are compiling a component. Core modules within components
+  // cannot use builtin modules; the component model has its own builtins.
+  // Only set by setIsComponent().
+  bool isComponent;
+
   // Enable JS String builtins for this module.
   bool jsStringBuiltins;
   // Enable imported string constants for this module, only available if the
@@ -128,6 +134,10 @@ struct FeatureOptions {
 
   // Parse the compile options bag.
   [[nodiscard]] bool init(JSContext* cx, HandleValue val);
+
+  // Marks these as the options of a component, disabling the core builtin
+  // modules that the options bag may have requested.
+  void setIsComponent();
 };
 
 // Describes the features that control wasm compilation.

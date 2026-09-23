@@ -221,6 +221,14 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
   return true;
 }
 
+void FeatureOptions::setIsComponent() {
+  isComponent = true;
+  mozIntGemm = false;
+  jsStringBuiltins = false;
+  jsStringConstants = false;
+  jsStringConstantsNamespace = nullptr;
+}
+
 FeatureArgs FeatureArgs::build(JSContext* cx, const FeatureOptions& options) {
   FeatureArgs features;
 
@@ -242,6 +250,10 @@ FeatureArgs FeatureArgs::build(JSContext* cx, const FeatureOptions& options) {
     // theoretically could allow a builtin module to import another builtin
     // module, but we'd need to find a way to prevent cycles. For now just
     // disable this.
+    MOZ_ASSERT(!options.jsStringBuiltins);
+    MOZ_ASSERT(!options.jsStringConstants);
+    MOZ_ASSERT(!options.mozIntGemm);
+  } else if (options.isComponent) {
     MOZ_ASSERT(!options.jsStringBuiltins);
     MOZ_ASSERT(!options.jsStringConstants);
     MOZ_ASSERT(!options.mozIntGemm);
