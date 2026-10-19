@@ -173,6 +173,16 @@ class FinalizationRegistryObject : public NativeObject {
 
   static bool unregisterRecord(FinalizationRecordObject* record);
 
+  // The original FinalizationRegistry.prototype.register for arguments that
+  // have been checked. `unregisterToken` may be undefined.
+  [[nodiscard]] static bool registerTarget(
+      JSContext* cx, HandleFinalizationRegistryObject registry,
+      HandleValue target, HandleValue heldValue, HandleValue unregisterToken);
+  // The original FinalizationRegistry.prototype.unregister for arguments that
+  // have been checked. Returns whether any registrations were removed.
+  static bool unregisterTarget(HandleFinalizationRegistryObject registry,
+                               HandleValue unregisterToken);
+
  private:
   static const JSClassOps classOps_;
   static const ClassSpec classSpec_;
