@@ -452,21 +452,26 @@ using ComponentNameAnnotations = mozilla::EnumSet<ComponentNameAnnotation>;
 [[nodiscard]] bool CanonicalizeName(mozilla::Span<const char> name,
                                     CacheableName* result);
 
-// Augments a component-model name with any attributes present on the name. Note
-// that this is generally not necessary for e.g. field names; you can just use
-// CacheableName for that purpose.
+// Stores a component-model name along with additional information such as
+// annotations (for plain names) and whether the name is an interface name.
+// Note that many names in the component model don't need any of this extra
+// info (e.g. field names); for those you can just use CacheableName.
 struct ComponentName {
   CacheableName name;
+  // Whether this is an interface name, like `wasi:cli/stdout`, rather than a
+  // plain name.
+  bool isInterface = false;
   ComponentNameAnnotations annotations;
 
   uint8_t annotationsLength;
   uint32_t resourceNameLength;
 
   explicit ComponentName() = default;
-  explicit ComponentName(CacheableName&& name,
+  explicit ComponentName(CacheableName&& name, bool isInterface,
                          ComponentNameAnnotations annotations,
                          uint8_t annotationsLength, uint32_t resourceNameLength)
       : name(std::move(name)),
+        isInterface(isInterface),
         annotations(annotations),
         annotationsLength(annotationsLength),
         resourceNameLength(resourceNameLength) {}

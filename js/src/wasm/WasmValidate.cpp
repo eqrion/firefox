@@ -5038,10 +5038,190 @@ enum class ComponentNameFragmentKind {
   }
 }
 
-[[nodiscard]] static bool DecodeComponentName(Decoder& d, const char* thing,
-                                              ComponentName* name) {
+// Whether `c` can be in an identifier of a semantic version: an ASCII
+// alphanumeric or a hyphen, or only a digit when `digitsOnly`.
+static bool IsSemverChar(uint8_t c, bool digitsOnly) {
+  return ('0' <= c && c <= '9') ||
+         (!digitsOnly &&
+          (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '-'));
+}
+
+// Decodes one of the dot-separated identifiers of a semantic version, which are
+// non-empty. The identifiers of the major, minor, and patch version are
+// `digitsOnly`.
+[[nodiscard]] static bool DecodeSemverIdentifier(Decoder& d, bool digitsOnly,
+                                                 bool* isNumeric,
+                                                 bool* hasLeadingZero) {
+  const uint8_t* start = d.currentPosition();
+  *isNumeric = true;
+  uint8_t c;
+  while (d.peekByte(&c) && IsSemverChar(c, digitsOnly)) {
+    *isNumeric = *isNumeric && '0' <= c && c <= '9';
+    MOZ_RELEASE_ASSERT(d.readBytes(1));
+  }
+  size_t length = d.currentPosition() - start;
+  *hasLeadingZero = length > 1 && start[0] == '0';
+  return length > 0;
+}
+
+// Decodes a `valid semver`, as defined by Semantic Versioning 2.0.
+[[nodiscard]] static bool DecodeSemver(Decoder& d, const char* thing) {
+  bool isNumeric;
+  bool hasLeadingZero;
+
+  // Parse the three dot-separated core versions.
+  for (uint32_t i = 0; i < 3; i++) {
+    if (i > 0 && !d.readLiteral(".")) {
+      return d.failf("invalid version in %s name", thing);
+    }
+
+    if (!DecodeSemverIdentifier(d, /*digitsOnly=*/true, &isNumeric,
+                                &hasLeadingZero) ||
+        hasLeadingZero) {
+      return d.failf("invalid version in %s name", thing);
+    }
+  }
+
+  // Parse the optional "pre-release" suffix.
+  if (d.readLiteral("-")) {
+    do {
+      if (!DecodeSemverIdentifier(d, /*digitsOnly=*/false, &isNumeric,
+                                  &hasLeadingZero) ||
+          (isNumeric && hasLeadingZero)) {
+        return d.failf("invalid version in %s name", thing);
+      }
+    } while (d.readLiteral("."));
+  }
+
+  // Parse the optional "build" suffix.
+  if (d.readLiteral("+")) {
+    do {
+      if (!DecodeSemverIdentifier(d, /*digitsOnly=*/false, &isNumeric,
+                                  &hasLeadingZero)) {
+        return d.failf("invalid version in %s name", thing);
+      }
+    } while (d.readLiteral("."));
+  }
+
+  return true;
+}
+
+// Decodes an `interfacename` of the form
+// `namespace:package/interface@<semver>`.
+[[nodiscard]] static bool DecodeComponentInterfaceName(Decoder& d,
+                                                       const char* thing) {
+  // Parse the namespace as a label.
+  if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/false)) {
+    return false;
+  }
+
+  // Then parse a colon.
+  if (!d.readLiteral(":")) {
+    return d.failf("invalid character in %s name", thing);
+  }
+
+  // Then parse a package.
+  if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/false)) {
+    return false;
+  }
+
+  // If we see another colon, then this was actually a nested namespace.
+  if (d.peekLiteral(":")) {
+    // TODO(wasm-cm): Support nested namespaces and packages.
+    return d.failf("nested namespaces in %s names are not supported", thing);
+  }
+
+  // Then parse a slash.
+  if (!d.readLiteral("/")) {
+    return d.failf("expected projection in %s name", thing);
+  }
+
+  // Then parse an interface.
+  if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+    return false;
+  }
+
+  // If we see another slash, then this was actually a nested package.
+  if (d.peekLiteral("/")) {
+    // TODO(wasm-cm): Support nested namespaces and packages.
+    return d.failf("nested projections in %s names are not supported", thing);
+  }
+
+  // If we see an '@', then parse semver.
+  if (d.readLiteral("@") && !DecodeSemver(d, thing)) {
+    return false;
+  }
+
+  return true;
+}
+
+// Decodes a `plainname`, and its annotations. `annotationsLength` is the
+// length of the annotations prefix, and `resourceNameLength` is the length of
+// the resource name for [constructor], [method], and [static] names.
+[[nodiscard]] static bool DecodeComponentPlainName(
+    Decoder& d, const char* thing, ComponentNameAnnotations* annots,
+    uint8_t* annotationsLength, uint32_t* resourceNameLength) {
   using Annot = ComponentNameAnnotation;
 
+  const uint8_t* beforeAnnotations = d.currentPosition();
+
+  // [constructor]/[method]/[static] must come first and are mutually
+  // exclusive
+  if (d.readLiteral("[constructor]")) {
+    *annots += Annot::Constructor;
+  } else if (d.readLiteral("[method]")) {
+    *annots += Annot::Method;
+  } else if (d.readLiteral("[static]")) {
+    *annots += Annot::Static;
+  }
+
+  // Then we can see [get] or [set]
+  if (d.readLiteral("[get]")) {
+    *annots += Annot::Get;
+  } else if (d.readLiteral("[set]")) {
+    *annots += Annot::Set;
+  }
+
+  const uint8_t* afterAnnotations = d.currentPosition();
+  MOZ_ASSERT(afterAnnotations - beforeAnnotations <=
+             std::numeric_limits<uint8_t>::max());
+  *annotationsLength = afterAnnotations - beforeAnnotations;
+
+  if (annots->contains(Annot::Constructor)) {
+    if (annots->contains(Annot::Get) || annots->contains(Annot::Set)) {
+      return d.fail("cannot use [get] or [set] with [constructor]");
+    }
+    if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+      return false;
+    }
+    *resourceNameLength = d.currentPosition() - afterAnnotations;
+  } else if (annots->contains(Annot::Method) ||
+             annots->contains(Annot::Static)) {
+    if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+      return false;
+    }
+    *resourceNameLength = d.currentPosition() - afterAnnotations;
+    if (d.done()) {
+      return d.failf("%s name ended unexpectedly", thing);
+    } else if (!d.readLiteral(".")) {
+      return d.failf("invalid character in %s name", thing);
+    }
+    if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+      return false;
+    }
+  } else {
+    if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Decodes a `plainname` or an `interfacename`.
+[[nodiscard]] static bool DecodeComponentName(Decoder& d, const char* thing,
+                                              ComponentName* name,
+                                              bool allowInterfaceName) {
   uint32_t len;
   if (!d.readVarU32(&len)) {
     return d.fail("expected name");
@@ -5053,6 +5233,7 @@ enum class ComponentNameFragmentKind {
     return d.fail("over-long name");
   }
 
+  bool isInterface;
   ComponentNameAnnotations annots;
   uint8_t annotationsLength = 0;
   uint32_t resourceNameLength = 0;
@@ -5084,65 +5265,20 @@ enum class ComponentNameFragmentKind {
     // For interface names, all three of namespace (e.g. "wasi:"), name (e.g.
     // "cli"), and "projection" (e.g. "/stdout") are required, while the
     // version (e.g. "@0.3.0") is optional.
-    //
-    // We can't distinguish up front between a plain or interface name (unless
-    // there is an annotation like "[constructor]"), so parsing must be ready
-    // to accommodate either.
-    //
-    // TODO(wasm-cm): Today we reject interface names entirely; the parser
-    // does not recognize the symbols used to delimit namespaces, projections,
-    // or versions.
+    mozilla::Span<const uint8_t> bytes(d.currentPosition(), len);
 
-    const uint8_t* beforeAnnotations = d.currentPosition();
-
-    // [constructor]/[method]/[static] must come first and are mutually
-    // exclusive
-    if (d.readLiteral("[constructor]")) {
-      annots += Annot::Constructor;
-    } else if (d.readLiteral("[method]")) {
-      annots += Annot::Method;
-    } else if (d.readLiteral("[static]")) {
-      annots += Annot::Static;
+    // Only interfaces contain a colon in them.
+    isInterface = std::find(bytes.begin(), bytes.end(), ':') != bytes.end();
+    if (isInterface && !allowInterfaceName) {
+      return d.failf("invalid character in %s name", thing);
     }
 
-    // Then we can see [get] or [set]
-    if (d.readLiteral("[get]")) {
-      annots += Annot::Get;
-    } else if (d.readLiteral("[set]")) {
-      annots += Annot::Set;
-    }
-
-    const uint8_t* afterAnnotations = d.currentPosition();
-    MOZ_ASSERT(afterAnnotations - beforeAnnotations <=
-               std::numeric_limits<decltype(annotationsLength)>::max());
-    annotationsLength = afterAnnotations - beforeAnnotations;
-
-    if (annots.contains(Annot::Constructor)) {
-      if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
-        return d.fail("cannot use [get] or [set] with [constructor]");
-      }
-      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
-        return false;
-      }
-      resourceNameLength = d.currentPosition() - afterAnnotations;
-    } else if (annots.contains(Annot::Method) ||
-               annots.contains(Annot::Static)) {
-      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
-        return false;
-      }
-      resourceNameLength = d.currentPosition() - afterAnnotations;
-      if (d.done()) {
-        return d.failf("%s name ended unexpectedly", thing);
-      } else if (!d.readLiteral(".")) {
-        return d.failf("invalid character in %s name", thing);
-      }
-      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
-        return false;
-      }
-    } else {
-      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
-        return false;
-      }
+    // Defer to specialized parsers for each case.
+    if (isInterface
+            ? !DecodeComponentInterfaceName(d, thing)
+            : !DecodeComponentPlainName(d, thing, &annots, &annotationsLength,
+                                        &resourceNameLength)) {
+      return false;
     }
 
     if (!d.done()) {
@@ -5154,8 +5290,8 @@ enum class ComponentNameFragmentKind {
   if (!d.readUTF8Bytes(len, &utf8Bytes)) {
     MOZ_CRASH("full name should have been decoded earlier");
   }
-  *name = ComponentName(std::move(utf8Bytes), annots, annotationsLength,
-                        resourceNameLength);
+  *name = ComponentName(std::move(utf8Bytes), isInterface, annots,
+                        annotationsLength, resourceNameLength);
 
   return true;
 }
@@ -5163,7 +5299,7 @@ enum class ComponentNameFragmentKind {
 [[nodiscard]] static bool DecodeComponentNameNoAnnotations(
     Decoder& d, const char* thing, CacheableName* name) {
   ComponentName nameEx;
-  if (!DecodeComponentName(d, thing, &nameEx)) {
+  if (!DecodeComponentName(d, thing, &nameEx, /*allowInterfaceName=*/false)) {
     return false;
   }
   if (!nameEx.annotations.isEmpty()) {
@@ -5172,6 +5308,39 @@ enum class ComponentNameFragmentKind {
 
   *name = std::move(nameEx.name);
   return true;
+}
+
+enum class ComponentExternNameFlagsRaw : uint8_t {
+  // Strangely, the binary encoding currently allows either 0x00 or 0x01 for the
+  // flags. Both do exactly the same thing. This is supposed to be cleaned up
+  // eventually.
+  Plain1 = 0x00,
+  Plain2 = 0x01,
+  VersionSuffix = 0x02,
+};
+
+// Decodes the name of an import or export (`importname'` or `exportname'`),
+// where `thing` is "import" or "export".
+[[nodiscard]] static bool DecodeComponentExternName(Decoder& d,
+                                                    const char* thing,
+                                                    ComponentName* name) {
+  uint8_t flags;
+  if (!d.readFixedU8(&flags)) {
+    return d.failf("expected %s flags", thing);
+  }
+
+  switch (flags) {
+    case uint8_t(ComponentExternNameFlagsRaw::Plain1):
+    case uint8_t(ComponentExternNameFlagsRaw::Plain2):
+      break;
+    case uint8_t(ComponentExternNameFlagsRaw::VersionSuffix):
+      // TODO(wasm-cm): Support semver?
+      return d.failf("version suffixes on %ss are not allowed", thing);
+    default:
+      return d.failf("invalid %s flags %#x", thing, flags);
+  }
+
+  return DecodeComponentName(d, thing, name, /*allowInterfaceName=*/true);
 }
 
 // TODO(wasm-cm): Documentation
@@ -6757,35 +6926,10 @@ static bool ValidateComponentNameAnnotations(
   return true;
 }
 
-enum class ComponentImportFlagsRaw : uint8_t {
-  // Strangely, the binary encoding currently allows either 0x00 or 0x01 for the
-  // flags. Both do exactly the same thing. This is supposed to be cleaned up
-  // eventually.
-  Plain1 = 0x00,
-  Plain2 = 0x01,
-  VersionSuffix = 0x02,
-};
-
 static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
                                   StronglyUniqueNameSet& nameDedup) {
-  uint8_t importFlags;
-  if (!d.readFixedU8(&importFlags)) {
-    return d.fail("expected import flags");
-  }
-
-  switch (importFlags) {
-    case uint8_t(ComponentImportFlagsRaw::Plain1):
-    case uint8_t(ComponentImportFlagsRaw::Plain2):
-      break;
-    case uint8_t(ComponentImportFlagsRaw::VersionSuffix):
-      // TODO(wasm-cm): Support semver?
-      return d.fail("version suffixes on imports are not allowed");
-    default:
-      return d.failf("invalid import flags %#x", importFlags);
-  }
-
   ComponentName importName;
-  if (!DecodeComponentName(d, "import", &importName)) {
+  if (!DecodeComponentExternName(d, "import", &importName)) {
     return false;
   }
 
@@ -6824,33 +6968,10 @@ static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
   return c->addImport(ComponentImport(std::move(importName), externDesc));
 }
 
-enum class ComponentExportFlagsRaw : uint8_t {
-  // As with imports, 0x00 and 0x01 are equivalent flags For Now.
-  Plain1 = 0x00,
-  Plain2 = 0x01,
-  VersionSuffix = 0x02,
-};
-
 [[nodiscard]] static bool DecodeComponentExport(
     Decoder& d, MutableComponent& c, StronglyUniqueNameSet& nameDedup) {
-  uint8_t exportFlags;
-  if (!d.readFixedU8(&exportFlags)) {
-    return d.fail("expected export flags");
-  }
-
-  switch (exportFlags) {
-    case uint8_t(ComponentImportFlagsRaw::Plain1):
-    case uint8_t(ComponentImportFlagsRaw::Plain2):
-      break;
-    case uint8_t(ComponentImportFlagsRaw::VersionSuffix):
-      // TODO(wasm-cm): Support semver?
-      return d.fail("version suffixes on exports are not allowed");
-    default:
-      return d.failf("invalid export flags %#x", exportFlags);
-  }
-
   ComponentName exportName;
-  if (!DecodeComponentName(d, "export", &exportName)) {
+  if (!DecodeComponentExternName(d, "export", &exportName)) {
     return false;
   }
 
