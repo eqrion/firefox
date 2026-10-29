@@ -145,6 +145,7 @@ struct ComponentVariantCase;
 struct ComponentResultType;
 struct ComponentFuncType;
 class ComponentResourceType;
+class ComponentInstanceType;
 using ComponentTypeVector =
     mozilla::Vector<ComponentType, 0, SystemAllocPolicy>;
 using ComponentRecordFieldVector =
@@ -193,6 +194,7 @@ class ComponentType {
   static bool func(ComponentFuncType&& inner, ComponentType* type);
   static bool resource(ComponentResourceType&& inner, ComponentType* type);
   static bool subResource(ComponentType* type);
+  static bool instance(ComponentInstanceType&& inner, ComponentType* type);
 
   ComponentTypeKind kind() const { return kind_; }
   RefPtr<ComponentTypeDef> typeDef() const { return typeDef_; }
@@ -211,6 +213,7 @@ class ComponentType {
   ComponentType asBorrow() const;
   const ComponentFuncType& asFunc() const;
   const ComponentResourceType& asResource() const;
+  const ComponentInstanceType& asInstance() const;
 
   // Whether the type is any kind of resource type (defined or `(sub resource)`)
   bool isAnyResource() const {
@@ -342,10 +345,158 @@ class ComponentResourceType {
   mozilla::Maybe<uint32_t> dtorIndex() const { return dtorIndex_; }
 };
 
-using ComponentTypeSchema = mozilla::Variant<
-    mozilla::Nothing, ComponentType, ComponentRecordFieldVector,
-    ComponentVariantCaseVector, ComponentTypeVector, CacheableNameVector,
-    ComponentResultType, ComponentFuncType, ComponentResourceType>;
+enum class ComponentNameAttribute : uint8_t {
+  Constructor,
+  Method,
+  Static,
+  Get,
+  Set,
+};
+using ComponentNameAttributes = mozilla::EnumSet<ComponentNameAttribute>;
+
+// Takes a valid component-model name and creates a "canonical" version of it
+// that can be used to check strong uniqueness.
+[[nodiscard]] bool CanonicalizeName(mozilla::Span<const char> name,
+                                    CacheableName* result);
+
+// Augments a component-model name with any attributes present on the name. Note
+// that this is generally not necessary for e.g. field names; you can just use
+// CacheableName for that purpose.
+struct ComponentName {
+  CacheableName name;
+  // Whether this is an interface name, like `wasi:cli/stdout`, rather than a
+  // plain name.
+  bool isInterface;
+  ComponentNameAttributes attributes;
+
+  uint8_t attributesLength;
+  uint32_t resourceNameLength;
+
+  explicit ComponentName() = default;
+  explicit ComponentName(CacheableName&& name, bool isInterface,
+                         ComponentNameAttributes attributes,
+                         uint8_t attributesLength, uint32_t resourceNameLength)
+      : name(std::move(name)),
+        isInterface(isInterface),
+        attributes(attributes),
+        attributesLength(attributesLength),
+        resourceNameLength(resourceNameLength) {}
+
+  mozilla::Span<const char> resourceName() const {
+    MOZ_ASSERT(attributes.contains(ComponentNameAttribute::Constructor) ||
+               attributes.contains(ComponentNameAttribute::Method) ||
+               attributes.contains(ComponentNameAttribute::Static));
+    MOZ_ASSERT(resourceNameLength > 0);
+    return mozilla::Span<const char>(name.utf8Bytes().data() + attributesLength,
+                                     resourceNameLength);
+  };
+  bool getterForSetter(CacheableName* out) const;
+
+  bool operator==(const ComponentName& other) const {
+    return name == other.name;
+  }
+  bool operator==(mozilla::Span<const char> other) const {
+    return name.utf8Bytes() == other;
+  }
+};
+
+// Describes an import or export from a wasm component.
+class ComponentExternDesc {
+  ComponentSort sort_;
+  ComponentType type_;
+
+  // TODO(wasm-cm): This is a total hack, but since we currently don't have a
+  // notion of core module types, we actually just store the index of the
+  // relevant core module within the component. This obviously will not work as
+  // soon as we do anything with multiple components.
+  uint32_t coreModuleIndex_;
+
+  explicit ComponentExternDesc(ComponentSort sort, ComponentType&& type)
+      : sort_(sort), type_(std::move(type)) {
+    MOZ_ASSERT(ComponentSortValidForExternDesc(sort));
+  }
+  explicit ComponentExternDesc(uint32_t coreModuleIndex)
+      : sort_(ComponentSort::CoreModule), coreModuleIndex_(coreModuleIndex) {}
+
+ public:
+  ComponentExternDesc() = default;
+
+  static ComponentExternDesc func(ComponentType&& funcType) {
+    MOZ_ASSERT(funcType.kind() == ComponentTypeKind::Func);
+    return ComponentExternDesc(ComponentSort::Func, std::move(funcType));
+  }
+  static ComponentExternDesc type(ComponentType&& type) {
+    return ComponentExternDesc(ComponentSort::Type, std::move(type));
+  }
+  static ComponentExternDesc instance(ComponentType&& instanceType) {
+    MOZ_ASSERT(instanceType.kind() == ComponentTypeKind::Instance);
+    return ComponentExternDesc(ComponentSort::Instance,
+                               std::move(instanceType));
+  }
+  static ComponentExternDesc coreModule(uint32_t coreModuleIndex) {
+    return ComponentExternDesc(coreModuleIndex);
+  }
+
+  bool isValid() const { return sort_ != ComponentSort::Invalid; }
+  ComponentSort sort() const { return sort_; }
+  ComponentType asFunc() const {
+    MOZ_RELEASE_ASSERT(sort() == ComponentSort::Func);
+    return type_;
+  }
+  ComponentType asType() const {
+    MOZ_RELEASE_ASSERT(sort() == ComponentSort::Type);
+    return type_;
+  }
+  ComponentType asInstance() const {
+    MOZ_RELEASE_ASSERT(sort() == ComponentSort::Instance);
+    return type_;
+  }
+  uint32_t asCoreModule() const {
+    MOZ_RELEASE_ASSERT(sort() == ComponentSort::CoreModule);
+    // TODO(wasm-cm): This should obviously return a proper core module type,
+    // when we actually support that.
+    return coreModuleIndex_;
+  }
+
+  // Checks whether an item can be ascribed the given new externdesc, e.g. a
+  // defined resource type being ascribed the (sub resource) type bound.
+  // `isNewSubResource` should be true if attempting to ascribe `(sub resource)`
+  // _and_ the `(sub resource)` was part of the current definition (as opposed
+  // to an eq of a previously-defined `(sub resource)`); i.e. are we
+  // "generating" the resource type now or did we already generate it?
+  static bool compatible(const ComponentExternDesc& defined,
+                         const ComponentExternDesc& ascribed,
+                         bool isNewSubResource);
+};
+
+static_assert(std::is_default_constructible_v<ComponentExternDesc>);
+
+struct ComponentInstanceTypeExport {
+  ComponentName name;
+  ComponentExternDesc desc;
+};
+
+using ComponentInstanceTypeExportVector =
+    mozilla::Vector<ComponentInstanceTypeExport, 0, SystemAllocPolicy>;
+
+class ComponentInstanceType {
+  ComponentInstanceTypeExportVector exports_;
+
+ public:
+  // Adds an export, whose name must be strongly-unique among the exports.
+  [[nodiscard]] bool addExport(ComponentName&& name, ComponentExternDesc desc);
+
+  // The exports, in declaration order.
+  const ComponentInstanceTypeExportVector& exports() const { return exports_; }
+  mozilla::Maybe<uint32_t> findExport(mozilla::Span<const char> name) const;
+};
+
+using ComponentTypeSchema =
+    mozilla::Variant<mozilla::Nothing, ComponentType,
+                     ComponentRecordFieldVector, ComponentVariantCaseVector,
+                     ComponentTypeVector, CacheableNameVector,
+                     ComponentResultType, ComponentFuncType,
+                     ComponentResourceType, ComponentInstanceType>;
 
 class ComponentTypeDef : public AtomicRefCounted<ComponentTypeDef> {
   ComponentTypeSchema schema_;
@@ -437,61 +588,6 @@ uint32_t CanonVariantDiscriminantSize(const ComponentType& type);
 // The offset of the payload in a variant-like type (variant, enum, option, or
 // result) in memory.
 uint32_t CanonVariantPayloadOffset(const ComponentType& type);
-
-enum class ComponentNameAttribute : uint8_t {
-  Constructor,
-  Method,
-  Static,
-  Get,
-  Set,
-};
-using ComponentNameAttributes = mozilla::EnumSet<ComponentNameAttribute>;
-
-// Takes a valid component-model name and creates a "canonical" version of it
-// that can be used to check strong uniqueness.
-[[nodiscard]] bool CanonicalizeName(mozilla::Span<const char> name,
-                                    CacheableName* result);
-
-// Augments a component-model name with any attributes present on the name. Note
-// that this is generally not necessary for e.g. field names; you can just use
-// CacheableName for that purpose.
-struct ComponentName {
-  CacheableName name;
-  // Whether this is an interface name, like `wasi:cli/stdout`, rather than a
-  // plain name.
-  bool isInterface;
-  ComponentNameAttributes attributes;
-
-  uint8_t attributesLength;
-  uint32_t resourceNameLength;
-
-  explicit ComponentName() = default;
-  explicit ComponentName(CacheableName&& name, bool isInterface,
-                         ComponentNameAttributes attributes,
-                         uint8_t attributesLength, uint32_t resourceNameLength)
-      : name(std::move(name)),
-        isInterface(isInterface),
-        attributes(attributes),
-        attributesLength(attributesLength),
-        resourceNameLength(resourceNameLength) {}
-
-  mozilla::Span<const char> resourceName() const {
-    MOZ_ASSERT(attributes.contains(ComponentNameAttribute::Constructor) ||
-               attributes.contains(ComponentNameAttribute::Method) ||
-               attributes.contains(ComponentNameAttribute::Static));
-    MOZ_ASSERT(resourceNameLength > 0);
-    return mozilla::Span<const char>(name.utf8Bytes().data() + attributesLength,
-                                     resourceNameLength);
-  };
-  bool getterForSetter(CacheableName* out) const;
-
-  bool operator==(const ComponentName& other) const {
-    return name == other.name;
-  }
-  bool operator==(mozilla::Span<const char> other) const {
-    return name.utf8Bytes() == other;
-  }
-};
 
 // Converts a label to a JS identifier with the JS-API's PascalCase (for types)
 // or CamelCase (for everything else), or leaves it as is (for enum/variant
@@ -786,6 +882,7 @@ class ComponentItem {
 // TODO(wasm-cm): Add static asserts for MaxComponents and
 // MaxComponentNestingDepth or whatever, eventually
 static_assert(MaxComponentCoreInstances <= ComponentItem::AliasInstanceMask);
+static_assert(MaxComponentInstances <= ComponentItem::AliasInstanceMask);
 
 struct ComponentItemHasher {
   using Lookup = ComponentItem;
@@ -848,68 +945,6 @@ class CoreInstanceDesc {
   const CoreInstanceVariant& desc() const { return desc_; }
   const CoreInstanceType& type() const { return *type_; }
 };
-
-// Describes an import or export from a wasm component.
-class ComponentExternDesc {
-  ComponentSort sort_;
-  ComponentType type_;
-
-  // TODO(wasm-cm): This is a total hack, but since we currently don't have a
-  // notion of core module types, we actually just store the index of the
-  // relevant core module within the component. This obviously will not work as
-  // soon as we do anything with multiple components.
-  uint32_t coreModuleIndex_;
-
-  explicit ComponentExternDesc(ComponentSort sort, ComponentType&& type)
-      : sort_(sort), type_(std::move(type)) {
-    MOZ_ASSERT(ComponentSortValidForExternDesc(sort));
-  }
-  explicit ComponentExternDesc(uint32_t coreModuleIndex)
-      : sort_(ComponentSort::CoreModule), coreModuleIndex_(coreModuleIndex) {}
-
- public:
-  ComponentExternDesc() = default;
-
-  static ComponentExternDesc func(ComponentType&& funcType) {
-    MOZ_ASSERT(funcType.kind() == ComponentTypeKind::Func);
-    return ComponentExternDesc(ComponentSort::Func, std::move(funcType));
-  }
-  static ComponentExternDesc type(ComponentType&& type) {
-    return ComponentExternDesc(ComponentSort::Type, std::move(type));
-  }
-  static ComponentExternDesc coreModule(uint32_t coreModuleIndex) {
-    return ComponentExternDesc(coreModuleIndex);
-  }
-
-  bool isValid() const { return sort_ != ComponentSort::Invalid; }
-  ComponentSort sort() const { return sort_; }
-  ComponentType asFunc() const {
-    MOZ_RELEASE_ASSERT(sort() == ComponentSort::Func);
-    return type_;
-  }
-  ComponentType asType() const {
-    MOZ_RELEASE_ASSERT(sort() == ComponentSort::Type);
-    return type_;
-  }
-  uint32_t asCoreModule() const {
-    MOZ_RELEASE_ASSERT(sort() == ComponentSort::CoreModule);
-    // TODO(wasm-cm): This should obviously return a proper core module type,
-    // when we actually support that.
-    return coreModuleIndex_;
-  }
-
-  // Checks whether an item can be ascribed the given new externdesc, e.g. a
-  // defined resource type being ascribed the (sub resource) type bound.
-  // `isNewSubResource` should be true if attempting to ascribe `(sub resource)`
-  // _and_ the `(sub resource)` was part of the current definition (as opposed
-  // to an eq of a previously-defined `(sub resource)`); i.e. are we
-  // "generating" the resource type now or did we already generate it?
-  static bool compatible(const ComponentExternDesc& defined,
-                         const ComponentExternDesc& ascribed,
-                         bool isNewSubResource);
-};
-
-static_assert(std::is_default_constructible_v<ComponentExternDesc>);
 
 class ComponentImport {
   // Be aware that the Component::importsByName_ stores a view into this name.
@@ -1002,6 +1037,9 @@ class Component : public JS::WasmComponent {
   // ComponentItem::itemIndex().
   CacheableNameVector coreExportAliasNames_;
 
+  // Whether the JS-API's `wasm:js/global` builtin is enabled for imports.
+  bool jsGlobalBuiltin_ = false;
+
   template <typename T>
   bool addDefinedItem(
       ComponentSort sort, T&& item,
@@ -1026,8 +1064,14 @@ class Component : public JS::WasmComponent {
   const CoreExternType& getCoreExportAliasType(
       ComponentSortIndex sortIndex) const;
 
+  // Gets the instance type export that a component export alias refers to.
+  const ComponentInstanceTypeExport& aliasedExport(ComponentItem alias) const;
+
  public:
   Component() = default;
+
+  bool jsGlobalBuiltin() const { return jsGlobalBuiltin_; }
+  void setJSGlobalBuiltin(bool enabled) { jsGlobalBuiltin_ = enabled; }
 
   // --------------------------------------------------------------------------
   // Accessors and adders for each index space
@@ -1057,7 +1101,16 @@ class Component : public JS::WasmComponent {
   }
 
   // TODO(wasm-cm): Functions for components
-  // TODO(wasm-cm): Functions for component instances
+
+  const ItemVector& instances() const { return instances_; }
+  // Gets the type of a component instance. It is always safe to call
+  // `.asInstance()` on the result.
+  ComponentType getTypeForInstance(uint32_t instanceIndex) const;
+
+  // Adds an alias of an export of a component instance, given the index of the
+  // export in the instance's type, to the index space for its sort.
+  [[nodiscard]] bool addExportAlias(uint32_t instanceIndex,
+                                    uint32_t exportIndex);
 
   const ItemVector& coreFuncs() const { return coreFuncs_; }
   const ComponentCoreFuncDesc& definedCoreFunc(uint32_t definedIndex) const {
@@ -1182,11 +1235,8 @@ struct MOZ_STACK_CLASS ComponentInstantiation {
   explicit ComponentInstantiation(JSContext* cx)
       : importValues(cx), loweredFuncs(cx) {}
 
-  // The callable read from the imports object for each function import, or
-  // null if it isn't callable.
-  //
-  // Indices correspond 1:1 with Component::imports(). Other sorts of imports
-  // are null for now, but will have values here once they are supported.
+  // The value read for each import, as readImport reads it. Indices
+  // correspond 1:1 with Component::imports().
   JS::RootedVector<JSObject*> importValues;
 
   // The function for each core func defined by (canon lower), created when it
@@ -1263,6 +1313,23 @@ class ComponentInstance {
       JSContext* cx, ComponentInstantiation& instantiation,
       const ComponentInlineExports& inlineExports,
       MutableHandleObject exportsObj);
+  // The JS-API's "read an import", of an import or an export of an imported
+  // instance, from `importObj`. A func is read as its callable, or null if it
+  // isn't callable, in which case a lowering of it traps. An instance is read
+  // as an array of what is read for each of its exports. Other sorts are read
+  // as null. Builtins are only resolved for the component's own imports, when
+  // `resolveBuiltins`.
+  [[nodiscard]] bool readImport(JSContext* cx, HandleObject importObj,
+                                const ComponentName& name,
+                                const ComponentExternDesc& desc,
+                                bool resolveBuiltins,
+                                MutableHandleObject result);
+  // Gets what readImport read for an imported func, or an export alias of
+  // one.
+  [[nodiscard]] bool getImportedFunc(JSContext* cx,
+                                     ComponentInstantiation& instantiation,
+                                     ComponentItem func,
+                                     MutableHandleObject result) const;
 
   // Create a lifted function for a component func defined in this component.
   [[nodiscard]] bool createLiftedFunction(JSContext* cx,

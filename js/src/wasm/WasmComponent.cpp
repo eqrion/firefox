@@ -448,6 +448,33 @@ bool ComponentType::subResource(ComponentType* type) {
   return true;
 }
 
+bool ComponentType::instance(ComponentInstanceType&& inner,
+                             ComponentType* type) {
+  ComponentTypeDef* def =
+      js_new<ComponentTypeDef>(ComponentTypeSchema(std::move(inner)));
+  if (!def) {
+    return false;
+  }
+  *type = ComponentType(ComponentTypeKind::Instance, def);
+  return true;
+}
+
+bool ComponentInstanceType::addExport(ComponentName&& name,
+                                      ComponentExternDesc desc) {
+  return exports_.append(
+      ComponentInstanceTypeExport{std::move(name), std::move(desc)});
+}
+
+mozilla::Maybe<uint32_t> ComponentInstanceType::findExport(
+    mozilla::Span<const char> name) const {
+  for (uint32_t i = 0; i < exports_.length(); i++) {
+    if (exports_[i].name == name) {
+      return mozilla::Some(i);
+    }
+  }
+  return mozilla::Nothing();
+}
+
 const ComponentRecordFieldVector& ComponentType::asRecord() const {
   MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Record);
   return typeDef_->schema().as<ComponentRecordFieldVector>();
@@ -518,6 +545,11 @@ const ComponentFuncType& ComponentType::asFunc() const {
 const ComponentResourceType& ComponentType::asResource() const {
   MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Resource);
   return typeDef_->schema().as<ComponentResourceType>();
+}
+
+const ComponentInstanceType& ComponentType::asInstance() const {
+  MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Instance);
+  return typeDef_->schema().as<ComponentInstanceType>();
 }
 
 bool ComponentType::structurallyEqual(const ComponentType& a,
@@ -629,6 +661,10 @@ bool ComponentTypeDef::structurallyEqual(const ComponentTypeDef& a,
         // they point at the same ComponentTypeDef (by pointer equality), but
         // this method has no concept of that.
         return false;
+      },
+      [&](const ComponentInstanceType& a) {
+        // Instance types are never canonicalized, like resource types.
+        return false;
       });
 }
 
@@ -719,8 +755,7 @@ HashNumber ComponentTypeHasher::hash(const ComponentType& t) {
       hash = AddMaybeComponentTypeToHash(hash, ft.resultType);
     } break;
     case ComponentTypeKind::Component:
-    case ComponentTypeKind::Instance:
-      // TODO(wasm-cm): Component and instance types not yet implemented
+      // TODO(wasm-cm): Component types not yet implemented
       MOZ_CRASH();
     default:
       MOZ_CRASH("should have been excluded from hashing");
@@ -760,8 +795,10 @@ bool ComponentCanonicalTypeSet::canonicalize(const ComponentType& type,
   MOZ_RELEASE_ASSERT(type.typeDef());
 
   // Resource types retain their uniqueness by skipping canonicalization.
+  // Instance types also skip it, since they may declare resource types.
   if (type.kind() == ComponentTypeKind::Resource ||
-      type.kind() == ComponentTypeKind::SubResource) {
+      type.kind() == ComponentTypeKind::SubResource ||
+      type.kind() == ComponentTypeKind::Instance) {
     *canonicalized = type;
     return true;
   }
@@ -1480,7 +1517,7 @@ ComponentType Component::getType(uint32_t typeIndex) const {
     case ComponentItem::ItemKind::Export:
       return exports_[item.itemIndex()].externDesc().asType();
     case ComponentItem::ItemKind::Alias:
-      MOZ_CRASH("should be impossible for now");
+      return aliasedExport(item).desc.asType();
     default:
       MOZ_CRASH();
   }
@@ -1520,7 +1557,46 @@ ComponentType Component::getTypeForFunc(uint32_t funcIndex) const {
     case ComponentItem::ItemKind::Export:
       return exports_[item.itemIndex()].externDesc().asFunc();
     case ComponentItem::ItemKind::Alias:
-      MOZ_CRASH("should be impossible for now");
+      return aliasedExport(item).desc.asFunc();
+    default:
+      MOZ_CRASH();
+  }
+}
+
+ComponentType Component::getTypeForInstance(uint32_t instanceIndex) const {
+  ComponentItem item = instances_[instanceIndex];
+  MOZ_ASSERT(item.sort() == ComponentSort::Instance);
+  switch (item.kind()) {
+    case ComponentItem::ItemKind::Import:
+      return imports_[item.itemIndex()].externDesc().asInstance();
+    case ComponentItem::ItemKind::Alias:
+      return aliasedExport(item).desc.asInstance();
+    default:
+      // TODO(wasm-cm): Defined and exported instances
+      MOZ_CRASH();
+  }
+}
+
+const ComponentInstanceTypeExport& Component::aliasedExport(
+    ComponentItem alias) const {
+  MOZ_RELEASE_ASSERT(alias.aliasKind() == ComponentAliasKind::Export);
+  ComponentType instanceType = getTypeForInstance(alias.aliasInstanceIndex());
+  return instanceType.asInstance().exports()[alias.itemIndex()];
+}
+
+bool Component::addExportAlias(uint32_t instanceIndex, uint32_t exportIndex) {
+  ComponentType instanceType = getTypeForInstance(instanceIndex);
+  ComponentSort sort =
+      instanceType.asInstance().exports()[exportIndex].desc.sort();
+  ComponentItem item = ComponentItem::alias(ComponentAliasKind::Export, sort,
+                                            instanceIndex, exportIndex);
+  switch (sort) {
+    case ComponentSort::Func:
+      return funcs_.append(item);
+    case ComponentSort::Type:
+      return types_.append(item);
+    case ComponentSort::Instance:
+      return instances_.append(item);
     default:
       MOZ_CRASH();
   }
@@ -1656,8 +1732,9 @@ ComponentItem Component::resolveSortIndex(ComponentSortIndex sortIndex) const {
       return funcs_[sortIndex.index];
     case ComponentSort::Type:
       return types_[sortIndex.index];
-    case ComponentSort::Component:
     case ComponentSort::Instance:
+      return instances_[sortIndex.index];
+    case ComponentSort::Component:
       // TODO(wasm-cm): Nested components
       MOZ_CRASH();
 
@@ -1767,11 +1844,26 @@ void ComponentInstance::setLiftCallEnteredGuest(bool entered) {
   return true;
 }
 
+// Whether `name` is the JS-API's `wasm:js/global` builtin, and it is enabled.
+static bool IsJSGlobalBuiltin(const Component& component,
+                              const ComponentName& name) {
+  static constexpr std::string_view JSGlobal = "wasm:js/global";
+  mozilla::Span<const char> bytes = name.name.utf8Bytes();
+  return component.jsGlobalBuiltin() &&
+         std::string_view(bytes.data(), bytes.size()) == JSGlobal;
+}
+
 // Whether reading the imports reads anything from the imports object.
 static bool NeedsImportsObject(const Component& component) {
   for (const ComponentImport& imp : component.imports()) {
     const ComponentExternDesc& desc = imp.externDesc();
-    if (desc.sort() != ComponentSort::Type || desc.asType().isAnyResource()) {
+    if (desc.sort() == ComponentSort::Type) {
+      if (desc.asType().isAnyResource()) {
+        return true;
+      }
+      continue;
+    }
+    if (!IsJSGlobalBuiltin(component, imp.name())) {
       return true;
     }
   }
@@ -1795,48 +1887,120 @@ bool ComponentInstance::readImports(JSContext* cx,
 
   for (size_t i = 0; i < component_->imports().length(); i++) {
     const ComponentImport& imp = component_->imports()[i];
-    const ComponentExternDesc& desc = imp.externDesc();
-    ComponentNameAttributes attrs = imp.name().attributes;
-
-    if (desc.sort() == ComponentSort::Type) {
-      if (!desc.asType().isAnyResource()) {
-        continue;
-      }
-      JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
+    if (!readImport(cx, importObj, imp.name(), imp.externDesc(),
+                    /*resolveBuiltins=*/true, importValues[i])) {
       return false;
-    }
-
-    // Validation only allows importing types and functions.
-    MOZ_RELEASE_ASSERT(desc.sort() == ComponentSort::Func);
-    if (attrs.contains(ComponentNameAttribute::Constructor) ||
-        attrs.contains(ComponentNameAttribute::Method) ||
-        attrs.contains(ComponentNameAttribute::Static)) {
-      JS_ReportErrorASCII(cx,
-                          "resource function imports are not supported yet");
-      return false;
-    }
-
-    Rooted<JSAtom*> name(cx, ComponentJSName(cx, imp.name(), /*isType=*/false));
-    if (!name) {
-      return false;
-    }
-    RootedId nameId(cx, AtomToId(name));
-
-    RootedValue value(cx);
-    bool isGetter = attrs.contains(ComponentNameAttribute::Get);
-    if (isGetter || attrs.contains(ComponentNameAttribute::Set)) {
-      if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
-        return false;
-      }
-    } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
-      return false;
-    }
-
-    if (IsCallable(value)) {
-      importValues[i].set(&value.toObject());
     }
   }
+  return true;
+}
 
+bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
+                                   const ComponentName& name,
+                                   const ComponentExternDesc& desc,
+                                   bool resolveBuiltins,
+                                   MutableHandleObject result) {
+  AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return false;
+  }
+
+  ComponentNameAttributes attrs = name.attributes;
+  result.set(nullptr);
+
+  if (desc.sort() == ComponentSort::Type) {
+    if (!desc.asType().isAnyResource()) {
+      return true;
+    }
+    JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
+    return false;
+  }
+  if (attrs.contains(ComponentNameAttribute::Constructor) ||
+      attrs.contains(ComponentNameAttribute::Method) ||
+      attrs.contains(ComponentNameAttribute::Static)) {
+    JS_ReportErrorASCII(cx, "resource function imports are not supported yet");
+    return false;
+  }
+
+  Rooted<JSAtom*> jsName(cx, ComponentJSName(cx, name, /*isType=*/false));
+  if (!jsName) {
+    return false;
+  }
+  RootedId nameId(cx, AtomToId(jsName));
+
+  RootedValue value(cx);
+  bool isGetter = attrs.contains(ComponentNameAttribute::Get);
+  if (resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
+    value.setObject(*realm_->maybeGlobal());
+  } else if (isGetter || attrs.contains(ComponentNameAttribute::Set)) {
+    if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
+      return false;
+    }
+  } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
+    return false;
+  }
+
+  if (desc.sort() == ComponentSort::Instance) {
+    if (!value.isObject()) {
+      UniqueChars nameChars = AtomToPrintableString(cx, jsName);
+      if (nameChars) {
+        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                 JSMSG_WASM_BAD_IMPORT_TYPE, nameChars.get(),
+                                 "object");
+      }
+      return false;
+    }
+    RootedObject instanceObj(cx, &value.toObject());
+    Rooted<ArrayObject*> exports(cx, NewDenseEmptyArray(cx));
+    if (!exports) {
+      return false;
+    }
+    RootedObject exportValue(cx);
+    for (const ComponentInstanceTypeExport& exp :
+         desc.asInstance().asInstance().exports()) {
+      if (!readImport(cx, instanceObj, exp.name, exp.desc,
+                      /*resolveBuiltins=*/false, &exportValue) ||
+          !NewbornArrayPush(cx, exports, ObjectOrNullValue(exportValue))) {
+        return false;
+      }
+    }
+    result.set(exports);
+    return true;
+  }
+
+  // Validation only allows importing types, functions and instances.
+  MOZ_RELEASE_ASSERT(desc.sort() == ComponentSort::Func);
+  if (IsCallable(value)) {
+    result.set(&value.toObject());
+  }
+  return true;
+}
+
+bool ComponentInstance::getImportedFunc(JSContext* cx,
+                                        ComponentInstantiation& instantiation,
+                                        ComponentItem func,
+                                        MutableHandleObject result) const {
+  // Walk up the export aliases to the import they come from, and then back
+  // down through the arrays that readImport read for each instance.
+  Vector<uint32_t, 4, SystemAllocPolicy> exportIndices;
+  ComponentItem item = func;
+  while (item.kind() == ComponentItem::ItemKind::Alias) {
+    MOZ_RELEASE_ASSERT(item.aliasKind() == ComponentAliasKind::Export);
+    if (!exportIndices.append(item.itemIndex())) {
+      ReportOutOfMemory(cx);
+      return false;
+    }
+    item = component_->instances()[item.aliasInstanceIndex()];
+  }
+  MOZ_RELEASE_ASSERT(item.kind() == ComponentItem::ItemKind::Import);
+
+  JSObject* value = instantiation.importValues[item.itemIndex()];
+  for (size_t i = exportIndices.length(); i > 0; i--) {
+    value = value->as<ArrayObject>()
+                .getDenseElement(exportIndices[i - 1])
+                .toObjectOrNull();
+  }
+  result.set(value);
   return true;
 }
 
@@ -1996,14 +2160,18 @@ bool ComponentInstance::getLoweredFunc(JSContext* cx,
 
   const TypeDef& coreFuncType = component_->getTypeForCoreFunc(coreFuncIndex);
   ComponentItem func = component_->funcs()[lowered.funcIndex];
-  if (func.kind() != ComponentItem::ItemKind::Import) {
+  if (func.kind() != ComponentItem::ItemKind::Import &&
+      func.kind() != ComponentItem::ItemKind::Alias) {
     // TODO(wasm-cm): Lowering a function lifted in this component needs an
     // adapter between two core functions. For now, it just traps.
     return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
   }
 
   // The JS-API links a function that traps for an import that isn't callable.
-  RootedObject hostCallable(cx, instantiation.importValues[func.itemIndex()]);
+  RootedObject hostCallable(cx);
+  if (!getImportedFunc(cx, instantiation, func, &hostCallable)) {
+    return false;
+  }
   if (!hostCallable) {
     return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
   }
