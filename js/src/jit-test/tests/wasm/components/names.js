@@ -367,3 +367,46 @@ const casingValues = new WebAssembly.ComponentInstance(casingComponent).exports;
                        /invalid variant discriminant/);
   }
 }
+
+// ----------------------------------------------------------------------------
+// External IDs
+
+// An external-id is the JS name of an import or export, used verbatim.
+{
+  const component = new WebAssembly.Component(wasmTextToBinary(`(component
+    (import "f" (external-id "external f") (func $f (result u32)))
+    (import "i" (external-id "Some:Instance") (instance $i
+      (export "g" (external-id "external g") (func (result u32)))))
+    (alias export $i "g" (func $g))
+    (core func $f' (canon lower (func $f)))
+    (core func $g' (canon lower (func $g)))
+    (core module $m
+      (import "" "f" (func $f (result i32)))
+      (import "" "g" (func $g (result i32)))
+      (func (export "f") (result i32) (call $f))
+      (func (export "g") (result i32) (call $g)))
+    (core instance $m (instantiate $m (with "" (instance
+      (export "f" (func $f'))
+      (export "g" (func $g'))))))
+    (func $ef (result u32) (canon lift (core func $m "f")))
+    (func $eg (result u32) (canon lift (core func $m "g")))
+    (export "plain-f" (external-id "Exported F") (func $ef))
+    (export "plain-g" (func $eg))
+    (core module $empty)
+    (export "my-module" (external-id "My Module") (core module $empty))
+  )`));
+
+  const log = [];
+  const imports = {
+    f: () => 100,
+    "external f": () => 1,
+    "Some:Instance": { g: () => 200, "external g": () => 2 },
+  };
+  const { exports } = new WebAssembly.ComponentInstance(component,
+                                                        loggingImports(imports, log));
+  assertDeepEq(log, ["external f", "Some:Instance"]);
+  assertDeepEq(Reflect.ownKeys(exports), ["Exported F", "plainG", "My Module"]);
+  assertEq(exports["Exported F"](), 1);
+  assertEq(exports.plainG(), 2);
+  assertEq(exports["My Module"] instanceof WebAssembly.Module, true);
+}

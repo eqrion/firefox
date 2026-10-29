@@ -13,9 +13,9 @@ function loggingImports(target, log) {
   });
 }
 
-function echoBytes() {
+function echoBytes(importDecl = `(import "wasm:js/global"`) {
   return wasmTextToBinary(`(component
-    (import "wasm:js/global" (instance $g
+    ${importDecl} (instance $g
       (export "component-test-echo" (func (param "x" u32) (result u32)))))
     (alias export $g "component-test-echo" (func $echo))
     (core func $echo' (canon lower (func $echo)))
@@ -115,6 +115,17 @@ for (const builtins of [["bogus", "js/global"],
   drainJobQueue();
   assertEq(Object.getPrototypeOf(errors[0]), TypeError.prototype);
   assertEq(Object.getPrototypeOf(errors[1]), WebAssembly.LinkError.prototype);
+}
+
+// An external-id naming the builtin resolves to it.
+{
+  const component = new WebAssembly.Component(
+    echoBytes(`(import "g" (external-id "wasm:js/global")`), enabled);
+  const log = [];
+  const { roundtrip } = new WebAssembly.ComponentInstance(component,
+                                                          loggingImports({}, log)).exports;
+  assertEq(roundtrip(6), 106);
+  assertDeepEq(log, []);
 }
 
 // Paths below wasm:js/global are projections off of the global object, with

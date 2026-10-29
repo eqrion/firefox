@@ -368,6 +368,7 @@ struct ComponentName {
   // Whether this is an interface name, like `wasi:cli/stdout`, rather than a
   // plain name.
   bool isInterface = false;
+  mozilla::Maybe<CacheableName> externalID;
   ComponentNameAnnotations annotations;
 
   uint8_t annotationsLength;

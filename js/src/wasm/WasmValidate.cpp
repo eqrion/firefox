@@ -5312,31 +5312,72 @@ enum class ComponentExternNameFlagsRaw : uint8_t {
   // eventually.
   Plain1 = 0x00,
   Plain2 = 0x01,
-  VersionSuffix = 0x02,
+  HasAttributes = 0x02,
 };
 
-// Decodes the name of an import or export (`importname'` or `exportname'`),
-// where `thing` is "import" or "export".
-[[nodiscard]] static bool DecodeComponentExternName(Decoder& d,
-                                                    const char* thing,
-                                                    ComponentName* name) {
+enum class ComponentNameAttributeRaw : uint8_t {
+  InterfaceName = 0x00,
+  VersionSuffix = 0x01,
+  ExternalID = 0x02,
+};
+
+// Decodes the name of an import or export, with optional attributes.
+// Corresponds to `nameattributes` in the component binary grammar.
+[[nodiscard]] static bool DecodeComponentImportOrExportName(
+    Decoder& d, const char* thing, ComponentName* name) {
   uint8_t flags;
   if (!d.readFixedU8(&flags)) {
     return d.failf("expected %s flags", thing);
   }
 
+  bool hasAttributes = false;
   switch (flags) {
     case uint8_t(ComponentExternNameFlagsRaw::Plain1):
     case uint8_t(ComponentExternNameFlagsRaw::Plain2):
       break;
-    case uint8_t(ComponentExternNameFlagsRaw::VersionSuffix):
-      // TODO(wasm-cm): Support semver?
-      return d.failf("version suffixes on %ss are not allowed", thing);
+    case uint8_t(ComponentExternNameFlagsRaw::HasAttributes): {
+      hasAttributes = true;
+    } break;
     default:
       return d.failf("invalid %s flags %#x", thing, flags);
   }
 
-  return DecodeComponentName(d, thing, name, /*allowInterfaceName=*/true);
+  if (!DecodeComponentName(d, thing, name, /*allowInterfaceName=*/true)) {
+    return false;
+  }
+
+  if (hasAttributes) {
+    uint32_t numAttributes;
+    if (!d.readVarU32(&numAttributes)) {
+      return d.failf("expected attribute count for %s name", thing);
+    }
+
+    for (uint32_t i = 0; i < numAttributes; i++) {
+      uint8_t attributeTypeRaw;
+      if (!d.readFixedU8(&attributeTypeRaw)) {
+        return d.failf("expected attribute for %s name", thing);
+      }
+
+      switch (attributeTypeRaw) {
+        case uint8_t(ComponentNameAttributeRaw::ExternalID): {
+          if (name->externalID.isSome()) {
+            return d.failf("duplicate external-id for %s name", thing);
+          }
+
+          CacheableName externalID;
+          if (!DecodeName(d, &externalID)) {
+            return d.failf("expected external-id for %s", thing);
+          }
+          name->externalID.emplace(std::move(externalID));
+        } break;
+        default:
+          return d.failf("unknown %s name attribute 0x%02x", thing,
+                         attributeTypeRaw);
+      }
+    }
+  }
+
+  return true;
 }
 
 // The type index space that types are decoded in, which can either
@@ -6386,7 +6427,7 @@ enum class AliasKindRaw : uint8_t {
   }
 
   ComponentName name;
-  if (!DecodeComponentExternName(d, "export", &name)) {
+  if (!DecodeComponentImportOrExportName(d, "export", &name)) {
     return false;
   }
   ComponentExternDesc desc;
@@ -7250,7 +7291,7 @@ enum class CanonDefKindRaw : uint8_t {
 static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
                                   StronglyUniqueNameSet& nameDedup) {
   ComponentName importName;
-  if (!DecodeComponentExternName(d, "import", &importName)) {
+  if (!DecodeComponentImportOrExportName(d, "import", &importName)) {
     return false;
   }
 
@@ -7294,7 +7335,7 @@ static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
 [[nodiscard]] static bool DecodeComponentExport(
     Decoder& d, MutableComponent& c, StronglyUniqueNameSet& nameDedup) {
   ComponentName exportName;
-  if (!DecodeComponentExternName(d, "export", &exportName)) {
+  if (!DecodeComponentImportOrExportName(d, "export", &exportName)) {
     return false;
   }
 

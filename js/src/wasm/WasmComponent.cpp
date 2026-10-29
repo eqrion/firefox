@@ -262,6 +262,11 @@ static mozilla::Span<const char> ComponentLabelOf(const ComponentName& name) {
 // representative JS string depending on the required context.
 JSAtom* wasm::ComponentJSName(JSContext* cx, const ComponentName& name,
                               bool isType) {
+  // If there is an external-id, it overrides the name.
+  if (name.externalID) {
+    return name.externalID->toAtom(cx);
+  }
+
   // Interface names are converted verbatim.
   if (name.isInterface) {
     return ComponentLabelToJS(cx, name.name.utf8Bytes(),
@@ -1875,7 +1880,8 @@ static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
   }
 
   static constexpr std::string_view JSGlobal = "wasm:js/global";
-  mozilla::Span<const char> bytes = name.name.utf8Bytes();
+  mozilla::Span<const char> bytes =
+      name.externalID ? name.externalID->utf8Bytes() : name.name.utf8Bytes();
   std::string_view specifier(bytes.data(), bytes.size());
 
   if (!specifier.starts_with(JSGlobal)) {
