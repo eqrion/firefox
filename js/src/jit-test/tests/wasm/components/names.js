@@ -189,11 +189,15 @@ invalidInterfaceName("WASI:http/handler", /unexpected uppercase/);
 invalidInterfaceName("wasi:HTTP/handler", /unexpected uppercase/);
 invalidInterfaceName("0wasi:http/handler", /start with a letter/);
 
-// The projection is required, and nesting is not supported.
+// The projection is required, and may be nested, but nested namespaces are not
+// supported.
 invalidInterfaceName("wasi:http", /expected projection/);
 invalidInterfaceName("wasi:http/", /ended unexpectedly/);
 invalidInterfaceName("wasi:http:types/handler", /nested namespaces/);
-invalidInterfaceName("wasi:http/types/handler", /nested projections/);
+validInterfaceName("wasi:http/types/handler");
+validInterfaceName("wasi:http/types/handler@1.0.0");
+invalidInterfaceName("wasi:http/types/", /ended unexpectedly/);
+invalidInterfaceName("wasi:http/types//handler", /invalid character/);
 
 // Annotations are not allowed.
 invalidInterfaceName("[method]wasi:http/handler", /invalid character/);

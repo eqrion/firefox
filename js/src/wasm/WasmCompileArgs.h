@@ -111,7 +111,7 @@ struct BuiltinModuleIds {
 // The JS-API builtins available as imports to this component. This defaults to
 // none enabled.
 struct ComponentBuiltins {
-  // `wasm:js/global`.
+  // `wasm:js/global` and its projections.
   bool jsGlobal = false;
 
   bool hasNone() const { return !jsGlobal; }

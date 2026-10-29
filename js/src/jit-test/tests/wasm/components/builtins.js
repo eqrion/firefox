@@ -117,6 +117,46 @@ for (const builtins of [["bogus", "js/global"],
   assertEq(Object.getPrototypeOf(errors[1]), WebAssembly.LinkError.prototype);
 }
 
+// Paths below wasm:js/global are projections off of the global object, with
+// one Get per segment at instantiation.
+{
+  const projectionBytes = wasmTextToBinary(`(component
+    (import "wasm:js/global/component-projection" (instance $p
+      (export "value" (func (result u32)))))
+    (import "wasm:js/global/component-projection/nested/value" (func $nested (result u32)))
+    (alias export $p "value" (func $value))
+    (core func $value' (canon lower (func $value)))
+    (core func $nested' (canon lower (func $nested)))
+    (func (export "instance-value") (result u32) (canon lift (core func $value')))
+    (func (export "nested-value") (result u32) (canon lift (core func $nested')))
+  )`);
+
+  const log = [];
+  globalThis["component-projection"] = {
+    get value() { log.push("value"); return () => 1; },
+    get nested() { log.push("nested"); return { value: () => 2 }; },
+  };
+  const { instanceValue, nestedValue } = new WebAssembly.ComponentInstance(
+    new WebAssembly.Component(projectionBytes, enabled)).exports;
+  assertDeepEq(log, ["value", "nested"]);
+  assertEq(instanceValue(), 1);
+  assertEq(nestedValue(), 2);
+
+  globalThis["component-projection"] = { value: () => 1 };
+  assertThrowsInstanceOf(() => new WebAssembly.ComponentInstance(
+    new WebAssembly.Component(projectionBytes, enabled)), TypeError);
+  delete globalThis["component-projection"];
+
+  // When disabled, the paths are ordinary import names.
+  const disabled = new WebAssembly.ComponentInstance(
+    new WebAssembly.Component(projectionBytes), {
+      "wasm:js/global/component-projection": { value: () => 3 },
+      "wasm:js/global/component-projection/nested/value": () => 4,
+    }).exports;
+  assertEq(disabled.instanceValue(), 3);
+  assertEq(disabled.nestedValue(), 4);
+}
+
 // A missing or non-callable global links a function that traps when called.
 for (const value of [undefined, 42]) {
   const saved = globalThis.componentTestEcho;

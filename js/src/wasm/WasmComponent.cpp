@@ -29,6 +29,7 @@
 
 #  include "vm/JSAtomUtils-inl.h"
 #  include "vm/JSObject-inl.h"
+#  include "vm/Realm-inl.h"
 #  include "wasm/WasmInstance-inl.h"
 
 using namespace js;
@@ -1865,17 +1866,62 @@ void ComponentInstance::setLiftCallEnteredGuest(bool entered) {
   return true;
 }
 
-// Whether `name` is the JS-API's `wasm:js/global` builtin, and it is enabled.
-static bool IsJSGlobalBuiltin(const Component& component,
-                              const ComponentName& name) {
+// If `name` is `wasm:js/global/*` and the builtin is enabled, then return the
+// substring for the path portion (including the initial '/', if any).
+static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
+    const Component& component, const ComponentName& name) {
   if (!component.builtins().jsGlobal) {
-    return false;
+    return mozilla::Nothing();
   }
 
   static constexpr std::string_view JSGlobal = "wasm:js/global";
   mozilla::Span<const char> bytes = name.name.utf8Bytes();
-  return bytes.size() == JSGlobal.length() &&
-         EqualChars(bytes.data(), JSGlobal.data(), JSGlobal.length());
+  std::string_view specifier(bytes.data(), bytes.size());
+
+  if (!specifier.starts_with(JSGlobal)) {
+    return mozilla::Nothing();
+  }
+
+  std::string_view path = specifier.substr(JSGlobal.size());
+  if (!path.empty() && !path.starts_with('/')) {
+    return mozilla::Nothing();
+  }
+  return mozilla::Some(path);
+}
+
+// The JS-API's "resolve a js global builtin", for the projections `path`.
+[[nodiscard]] static bool ResolveJSGlobalBuiltin(JSContext* cx,
+                                                 JSObject* global,
+                                                 std::string_view path,
+                                                 MutableHandleValue result) {
+  result.setObject(*global);
+
+  // Perform a get for each '/'-prefixed path segment, which may be empty.
+  RootedObject obj(cx);
+  RootedId id(cx);
+  while (!path.empty()) {
+    path.remove_prefix(1);
+    std::string_view projection = path.substr(0, path.find('/'));
+    path.remove_prefix(projection.size());
+
+    // Fail if the current path segment matched not an object.
+    if (!result.isObject()) {
+      ReportNotObject(cx, result);
+      return false;
+    }
+    obj = &result.toObject();
+
+    // Get the next path segment.
+    JSAtom* atom = AtomizeUTF8Chars(cx, projection.data(), projection.length());
+    if (!atom) {
+      return false;
+    }
+    id = AtomToId(atom);
+    if (!GetProperty(cx, obj, obj, id, result)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Whether reading the imports reads anything from the imports object.
@@ -1891,7 +1937,7 @@ static bool NeedsImportsObject(const Component& component) {
     }
 
     // `wasm:js/global` is provided (if enabled).
-    if (!IsJSGlobalBuiltin(component, imp.name())) {
+    if (JSGlobalBuiltinPath(component, imp.name()).isNothing()) {
       return true;
     }
   }
@@ -1944,6 +1990,10 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
   }
   RootedId nameId(cx, AtomToId(jsName));
   RootedValue value(cx);
+  mozilla::Maybe<std::string_view> jsGlobalPath;
+  if (resolveBuiltins) {
+    jsGlobalPath = JSGlobalBuiltinPath(*component_, name);
+  }
 
   switch (desc.sort()) {
     case js::wasm::ComponentSort::Type: {
@@ -1957,8 +2007,11 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
       return false;
     }
     case ComponentSort::Instance: {
-      if (resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
-        value.setObject(*realm_->maybeGlobal());
+      if (jsGlobalPath) {
+        if (!ResolveJSGlobalBuiltin(cx, realm_->maybeGlobal(), *jsGlobalPath,
+                                    &value)) {
+          return false;
+        }
       } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
         return false;
       }
@@ -2031,8 +2084,11 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
       }
 
       bool isGetter = annots.contains(Annot::Get);
-      if (resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
-        value.setObject(*realm_->maybeGlobal());
+      if (jsGlobalPath) {
+        if (!ResolveJSGlobalBuiltin(cx, realm_->maybeGlobal(), *jsGlobalPath,
+                                    &value)) {
+          return false;
+        }
       } else if (isGetter || annots.contains(Annot::Set)) {
         if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
           return false;

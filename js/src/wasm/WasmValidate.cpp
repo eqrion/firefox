@@ -5107,7 +5107,7 @@ static bool IsSemverChar(uint8_t c, bool digitsOnly) {
 }
 
 // Decodes an `interfacename` of the form
-// `namespace:package/interface@<semver>`.
+// `namespace:package/interface/*@<semver>`.
 [[nodiscard]] static bool DecodeComponentInterfaceName(Decoder& d,
                                                        const char* thing) {
   // Parse the namespace as a label.
@@ -5136,16 +5136,12 @@ static bool IsSemverChar(uint8_t c, bool digitsOnly) {
     return d.failf("expected projection in %s name", thing);
   }
 
-  // Then parse an interface.
-  if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
-    return false;
-  }
-
-  // If we see another slash, then this was actually a nested package.
-  if (d.peekLiteral("/")) {
-    // TODO(wasm-cm): Support nested namespaces and packages.
-    return d.failf("nested projections in %s names are not supported", thing);
-  }
+  // Then parse (possibly nested) interface names.
+  do {
+    if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+      return false;
+    }
+  } while (d.readLiteral("/"));
 
   // If we see an '@', then parse semver.
   if (d.readLiteral("@") && !DecodeSemver(d, thing)) {
