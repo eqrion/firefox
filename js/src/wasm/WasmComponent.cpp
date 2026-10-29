@@ -96,9 +96,9 @@ bool wasm::CanonicalizeName(mozilla::Span<const char> name,
     }
   }
 
-  // Step 3: Strip all attributes from the name besides [constructor] and [set].
-  // This is always a trim from the beginning since [constructor] must appear
-  // solo and [set] must appear second.
+  // Step 3: Strip all annotations from the name besides [constructor] and
+  // [set]. This is always a trim from the beginning since [constructor] must
+  // appear solo and [set] must appear second.
   if (buf[0] == '[') {
     intptr_t newStartIndex = 0;
     if (buf[1] == 'm') {
@@ -117,20 +117,20 @@ bool wasm::CanonicalizeName(mozilla::Span<const char> name,
 }
 
 bool ComponentName::getterForSetter(CacheableName* out) const {
-  MOZ_RELEASE_ASSERT(attributes.contains(ComponentNameAttribute::Set));
+  MOZ_RELEASE_ASSERT(annotations.contains(ComponentNameAnnotation::Set));
 
   UTF8Bytes b;
 
-  // Append other attributes
-  if (attributes.contains(ComponentNameAttribute::Constructor) &&
+  // Append other annotations
+  if (annotations.contains(ComponentNameAnnotation::Constructor) &&
       !b.append("[constructor]", strlen("[constructor]"))) {
     return false;
   }
-  if (attributes.contains(ComponentNameAttribute::Method) &&
+  if (annotations.contains(ComponentNameAnnotation::Method) &&
       !b.append("[method]", strlen("[method]"))) {
     return false;
   }
-  if (attributes.contains(ComponentNameAttribute::Static) &&
+  if (annotations.contains(ComponentNameAnnotation::Static) &&
       !b.append("[static]", strlen("[static]"))) {
     return false;
   }
@@ -141,8 +141,8 @@ bool ComponentName::getterForSetter(CacheableName* out) const {
   }
 
   // Append the rest of the name
-  if (!b.append(name.utf8Bytes().data() + attributesLength,
-                name.utf8Bytes().size() - attributesLength)) {
+  if (!b.append(name.utf8Bytes().data() + annotationsLength,
+                name.utf8Bytes().size() - annotationsLength)) {
     return false;
   }
 
@@ -245,8 +245,8 @@ static mozilla::Span<const char> ComponentLabelOf(const ComponentName& name) {
 
   // If this is a method or static, skip the 'resource.' to get to the member
   // name.
-  if (name.attributes.contains(ComponentNameAttribute::Method) ||
-      name.attributes.contains(ComponentNameAttribute::Static)) {
+  if (name.annotations.contains(ComponentNameAnnotation::Method) ||
+      name.annotations.contains(ComponentNameAnnotation::Static)) {
     size_t dot = 0;
     while (label[dot] != '.') {
       dot++;
@@ -261,6 +261,9 @@ static mozilla::Span<const char> ComponentLabelOf(const ComponentName& name) {
 // representative JS string depending on the required context.
 JSAtom* wasm::ComponentJSName(JSContext* cx, const ComponentName& name,
                               bool isType) {
+  if (name.externalID) {
+    return name.externalID->toAtom(cx);
+  }
   if (name.isInterface) {
     return ComponentLabelToJS(cx, name.name.utf8Bytes(),
                               ComponentJSCase::Verbatim);
@@ -2012,13 +2015,60 @@ void ComponentHandleTable::remove(uint32_t index,
   return true;
 }
 
-// Whether `name` is the JS-API's `wasm:js/global` builtin, and it is enabled.
-static bool IsJSGlobalBuiltin(const Component& component,
-                              const ComponentName& name) {
+// If `name` is the JS-API's `wasm:js/global` builtin or a projection of it,
+// and it is enabled, returns the projections: empty for `wasm:js/global`, and
+// `a/b` for `wasm:js/global/a/b`.
+static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
+    const Component& component, const ComponentName& name) {
   static constexpr std::string_view JSGlobal = "wasm:js/global";
-  mozilla::Span<const char> bytes = name.name.utf8Bytes();
-  return component.jsGlobalBuiltin() &&
-         std::string_view(bytes.data(), bytes.size()) == JSGlobal;
+  mozilla::Span<const char> bytes =
+      name.externalID ? name.externalID->utf8Bytes() : name.name.utf8Bytes();
+  std::string_view specifier(bytes.data(), bytes.size());
+  if (!component.jsGlobalBuiltin() || !specifier.starts_with(JSGlobal)) {
+    return mozilla::Nothing();
+  }
+  std::string_view path = specifier.substr(JSGlobal.size());
+  if (path.empty()) {
+    return mozilla::Some(path);
+  }
+  if (!path.starts_with('/')) {
+    return mozilla::Nothing();
+  }
+  return mozilla::Some(path.substr(1));
+}
+
+// The JS-API's "resolve a js global builtin", for the projections `path`.
+[[nodiscard]] static bool ResolveJSGlobalBuiltin(JSContext* cx,
+                                                 JSObject* global,
+                                                 std::string_view path,
+                                                 MutableHandleValue result) {
+  result.setObject(*global);
+  if (path.empty()) {
+    return true;
+  }
+  RootedObject obj(cx);
+  RootedId id(cx);
+  while (true) {
+    size_t end = path.find('/');
+    std::string_view projection = path.substr(0, end);
+    if (!result.isObject()) {
+      ReportNotObject(cx, result);
+      return false;
+    }
+    obj = &result.toObject();
+    JSAtom* atom = AtomizeUTF8Chars(cx, projection.data(), projection.length());
+    if (!atom) {
+      return false;
+    }
+    id = AtomToId(atom);
+    if (!GetProperty(cx, obj, obj, id, result)) {
+      return false;
+    }
+    if (end == std::string_view::npos) {
+      return true;
+    }
+    path.remove_prefix(end + 1);
+  }
 }
 
 // Whether reading the imports reads anything from the imports object.
@@ -2031,7 +2081,7 @@ static bool NeedsImportsObject(const Component& component) {
       }
       continue;
     }
-    if (!IsJSGlobalBuiltin(component, imp.name())) {
+    if (JSGlobalBuiltinPath(component, imp.name()).isNothing()) {
       return true;
     }
   }
@@ -2158,12 +2208,13 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
                                    const ComponentName& name,
                                    const ComponentExternDesc& desc,
                                    MutableHandleObject result) {
+  using Annot = ComponentNameAnnotation;
   AutoCheckRecursionLimit recursion(cx);
   if (!recursion.check(cx)) {
     return false;
   }
 
-  ComponentNameAttributes attrs = name.attributes;
+  ComponentNameAnnotations annots = name.annotations;
   result.set(nullptr);
 
   // Type imports are only read if they declare a new resource type, which is
@@ -2195,15 +2246,21 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
   // Functions of a host resource are read from its constructor, rather than
   // the object of the scope. A method is called with its first argument as
   // the receiver, and a constructor is constructed.
-  bool isConstructor = attrs.contains(ComponentNameAttribute::Constructor);
-  bool isMethod = attrs.contains(ComponentNameAttribute::Method);
+  bool isConstructor = annots.contains(Annot::Constructor);
+  bool isMethod = annots.contains(Annot::Method);
   RootedValue value(cx);
   RootedObject lookupTarget(cx, scope.object);
-  if (scope.resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
-    value.setObject(*realm_->maybeGlobal());
+  mozilla::Maybe<std::string_view> builtinPath;
+  if (scope.resolveBuiltins) {
+    builtinPath = JSGlobalBuiltinPath(*component_, name);
+  }
+  if (builtinPath) {
+    if (!ResolveJSGlobalBuiltin(cx, realm_->maybeGlobal(), *builtinPath,
+                                &value)) {
+      return false;
+    }
     lookupTarget = nullptr;
-  } else if (isConstructor || isMethod ||
-             attrs.contains(ComponentNameAttribute::Static)) {
+  } else if (isConstructor || isMethod || annots.contains(Annot::Static)) {
     RootedObject ctor(
         cx, hostResourceCtor(scope.resourceType(name.resourceName())));
     MOZ_ASSERT(ctor);
@@ -2225,8 +2282,8 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
   }
 
   if (lookupTarget) {
-    bool isGetter = attrs.contains(ComponentNameAttribute::Get);
-    if (isGetter || attrs.contains(ComponentNameAttribute::Set)) {
+    bool isGetter = annots.contains(Annot::Get);
+    if (isGetter || annots.contains(Annot::Set)) {
       if (!FindAccessor(cx, lookupTarget, nameId, isGetter, &value)) {
         return false;
       }
@@ -2748,7 +2805,7 @@ bool ComponentInstance::createLiftedFunction(
 bool ComponentInstance::createExportsObject(
     JSContext* cx, ComponentInstantiation& instantiation,
     MutableHandleObject exportsObj) {
-  using Attr = ComponentNameAttribute;
+  using Annot = ComponentNameAnnotation;
 
   exportsObj.set(NewPlainObjectWithProto(cx, nullptr));
   if (!exportsObj) {
@@ -2756,13 +2813,13 @@ bool ComponentInstance::createExportsObject(
   }
 
   for (const ComponentExport& exp : component_->exports()) {
-    ComponentNameAttributes attrs = exp.name().attributes;
-    if (attrs.contains(Attr::Constructor) || attrs.contains(Attr::Method) ||
-        attrs.contains(Attr::Static)) {
+    ComponentNameAnnotations annots = exp.name().annotations;
+    if (annots.contains(Annot::Constructor) || annots.contains(Annot::Method) ||
+        annots.contains(Annot::Static)) {
       // TODO(wasm-cm): These belong on guest resource classes.
       continue;
     }
-    if (attrs.contains(Attr::Get) || attrs.contains(Attr::Set)) {
+    if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
       JS_ReportErrorASCII(cx, "accessor exports are not supported yet");
       return false;
     }
