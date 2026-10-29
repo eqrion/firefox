@@ -1865,11 +1865,33 @@ void ComponentInstance::setLiftCallEnteredGuest(bool entered) {
   return true;
 }
 
+// Whether `name` is the JS-API's `wasm:js/global` builtin, and it is enabled.
+static bool IsJSGlobalBuiltin(const Component& component,
+                              const ComponentName& name) {
+  if (!component.builtins().jsGlobal) {
+    return false;
+  }
+
+  static constexpr std::string_view JSGlobal = "wasm:js/global";
+  mozilla::Span<const char> bytes = name.name.utf8Bytes();
+  return bytes.size() == JSGlobal.length() &&
+         EqualChars(bytes.data(), JSGlobal.data(), JSGlobal.length());
+}
+
 // Whether reading the imports reads anything from the imports object.
 static bool NeedsImportsObject(const Component& component) {
   for (const ComponentImport& imp : component.imports()) {
     const ComponentExternDesc& desc = imp.externDesc();
-    if (desc.sort() != ComponentSort::Type || desc.asType().isAnyResource()) {
+    if (desc.sort() == ComponentSort::Type) {
+      // We don't read anything for non-resource type imports.
+      if (desc.asType().isAnyResource()) {
+        return true;
+      }
+      continue;
+    }
+
+    // `wasm:js/global` is provided (if enabled).
+    if (!IsJSGlobalBuiltin(component, imp.name())) {
       return true;
     }
   }
@@ -1894,7 +1916,7 @@ bool ComponentInstance::readImports(JSContext* cx,
   for (size_t i = 0; i < component_->imports().length(); i++) {
     const ComponentImport& imp = component_->imports()[i];
     if (!readImport(cx, importObj, imp.name(), imp.externDesc(),
-                    importValues[i])) {
+                    /*resolveBuiltins=*/true, importValues[i])) {
       return false;
     }
   }
@@ -1904,6 +1926,7 @@ bool ComponentInstance::readImports(JSContext* cx,
 bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
                                    const ComponentName& name,
                                    const ComponentExternDesc& desc,
+                                   bool resolveBuiltins,
                                    MutableHandleObject result) {
   using Annot = ComponentNameAnnotation;
 
@@ -1934,7 +1957,9 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
       return false;
     }
     case ComponentSort::Instance: {
-      if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
+      if (resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
+        value.setObject(*realm_->maybeGlobal());
+      } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
         return false;
       }
 
@@ -1968,7 +1993,7 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
         // Get the instance's exported value by doing "read the import" on the
         // imported instance.
         if (!readImport(cx, importedInstanceObj, exp.name, exp.desc,
-                        &exportObj)) {
+                        /*resolveBuiltins=*/false, &exportObj)) {
           return false;
         }
 
@@ -2006,7 +2031,9 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
       }
 
       bool isGetter = annots.contains(Annot::Get);
-      if (isGetter || annots.contains(Annot::Set)) {
+      if (resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
+        value.setObject(*realm_->maybeGlobal());
+      } else if (isGetter || annots.contains(Annot::Set)) {
         if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
           return false;
         }

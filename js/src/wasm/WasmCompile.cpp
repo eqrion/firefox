@@ -34,6 +34,7 @@
 #include "util/Text.h"
 #include "vm/HelperThreads.h"
 #include "vm/JSAtomState.h"
+#include "vm/JSObject.h"
 #include "vm/Realm.h"
 #include "wasm/WasmBaselineCompile.h"
 #include "wasm/WasmConstants.h"
@@ -205,6 +206,7 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
     }
 
     RootedValue jsStringModule(cx, StringValue(cx->names().jsStringModule));
+    RootedValue jsGlobalModule(cx, StringValue(cx->names().jsGlobalModule));
     RootedValue nextBuiltin(cx);
     while (true) {
       bool done;
@@ -215,24 +217,40 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
         break;
       }
 
-      bool jsStringBuiltins;
-      if (!JS::LooselyEqual(cx, nextBuiltin, jsStringModule,
-                            &jsStringBuiltins)) {
+      // Convert once so that the comparisons below don't run user code
+      // multiple times.
+      if (!ToPrimitive(cx, &nextBuiltin)) {
         return false;
       }
 
-      // We ignore unknown builtins
-      if (!jsStringBuiltins) {
+      bool jsStringBuiltins;
+      bool isJSGlobalBuiltin;
+      if (!JS::LooselyEqual(cx, nextBuiltin, jsStringModule,
+                            &jsStringBuiltins) ||
+          !JS::LooselyEqual(cx, nextBuiltin, jsGlobalModule,
+                            &isJSGlobalBuiltin)) {
+        return false;
+      }
+
+      if (jsStringBuiltins) {
+        if (this->coreBuiltins.jsString) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_DUPLICATE_BUILTIN);
+          return false;
+        }
+        this->coreBuiltins.jsString = true;
         continue;
       }
 
-      // You cannot request the same builtin twice
-      if (this->coreBuiltins.jsString && jsStringBuiltins) {
-        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                 JSMSG_WASM_DUPLICATE_BUILTIN);
-        return false;
+      if (isJSGlobalBuiltin) {
+        if (this->componentBuiltins.jsGlobal) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_DUPLICATE_BUILTIN);
+          return false;
+        }
+        this->componentBuiltins.jsGlobal = true;
+        continue;
       }
-      this->coreBuiltins.jsString = jsStringBuiltins;
     }
   }
 
@@ -244,6 +262,9 @@ void FeatureOptions::filterToLayer(bool isComponent) {
   if (isComponent) {
     // Core module builtins are not allowed inside of a component.
     coreBuiltins = BuiltinModuleIds();
+  } else {
+    // Component builtins are not allowed in a module.
+    componentBuiltins = ComponentBuiltins();
   }
 }
 
@@ -269,9 +290,13 @@ FeatureArgs FeatureArgs::build(JSContext* cx, const FeatureOptions& options) {
     // module, but we'd need to find a way to prevent cycles. For now just
     // disable this.
     MOZ_ASSERT(options.coreBuiltins.hasNone());
+    MOZ_ASSERT(options.componentBuiltins.hasNone());
   } else if (options.isComponent) {
     MOZ_ASSERT(options.coreBuiltins.hasNone());
+    // Enable component builtins that have been selected by the user.
+    features.componentBuiltins = options.componentBuiltins;
   } else {
+    MOZ_ASSERT(options.componentBuiltins.hasNone());
     // Enable builtin modules that have been selected by the user.
     features.builtinModules = options.coreBuiltins;
   }
@@ -1151,6 +1176,7 @@ SharedComponent wasm::CompileComponent(
     return nullptr;
   }
 
+  c->setBuiltins(args.features.componentBuiltins);
   return c;
 }
 #endif  // ENABLE_WASM_COMPONENTS

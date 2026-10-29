@@ -1042,6 +1042,9 @@ class Component : public JS::WasmComponent {
   // indexed by the alias's ComponentItem::itemIndex().
   CacheableNameVector exportAliasNames_;
 
+  // The JS-API builtins enabled for imports.
+  ComponentBuiltins builtins_;
+
   template <typename T>
   bool addDefinedItem(
       ComponentSort sort, T&& item,
@@ -1083,6 +1086,9 @@ class Component : public JS::WasmComponent {
 
  public:
   Component() = default;
+
+  const ComponentBuiltins& builtins() const { return builtins_; }
+  void setBuiltins(const ComponentBuiltins& builtins) { builtins_ = builtins; }
 
   // --------------------------------------------------------------------------
   // Accessors and adders for each index space
@@ -1313,6 +1319,7 @@ class ComponentInstance {
   [[nodiscard]] bool readImport(JSContext* cx, HandleObject importObj,
                                 const ComponentName& name,
                                 const ComponentExternDesc& desc,
+                                bool resolveBuiltins,
                                 MutableHandleObject result);
   // Gets the imported value for an item, following export aliases if they lead
   // to an import.

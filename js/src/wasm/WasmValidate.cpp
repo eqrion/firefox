@@ -7728,7 +7728,9 @@ bool wasm::DecodeComponent(Decoder& d, MutableComponent c,
 
 bool wasm::Validate(JSContext* cx, const BytecodeSource& bytecode,
                     const FeatureOptions& options, UniqueChars* error) {
-  FeatureArgs features = FeatureArgs::build(cx, options);
+  FeatureOptions moduleOptions = options;
+  moduleOptions.filterToLayer(/*isComponent=*/false);
+  FeatureArgs features = FeatureArgs::build(cx, moduleOptions);
 
 #ifdef ENABLE_WASM_COMPONENTS
   if (features.components) {
@@ -7739,5 +7741,5 @@ bool wasm::Validate(JSContext* cx, const BytecodeSource& bytecode,
     }
   }
 #endif
-  return ValidateModule(cx, bytecode, features, options, error);
+  return ValidateModule(cx, bytecode, features, moduleOptions, error);
 }

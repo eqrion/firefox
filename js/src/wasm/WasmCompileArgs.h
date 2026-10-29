@@ -108,6 +108,15 @@ struct BuiltinModuleIds {
   }
 };
 
+// The JS-API builtins available as imports to this component. This defaults to
+// none enabled.
+struct ComponentBuiltins {
+  // `wasm:js/global`.
+  bool jsGlobal = false;
+
+  bool hasNone() const { return !jsGlobal; }
+};
+
 // Describes per-compilation settings that are controlled by an options bag
 // passed to compilation and validation functions. This is used by module and
 // component compilation.
@@ -130,6 +139,9 @@ struct FeatureOptions {
 
   // The builtins enabled for core modules.
   BuiltinModuleIds coreBuiltins;
+
+  // The builtins enabled for components.
+  ComponentBuiltins componentBuiltins;
 
   // Parse the compile options bag. This may be before we've decoded the
   // 'layer' field of the binary to know if this is a module or component, and
@@ -186,6 +198,8 @@ struct FeatureArgs {
   bool isBuiltinModule;
   // The set of builtin modules that are imported by this module.
   BuiltinModuleIds builtinModules;
+  // The set of component builtins that are imported by this component.
+  ComponentBuiltins componentBuiltins;
 };
 
 // Observed feature usage for a compiled module. Intended to be used for use
