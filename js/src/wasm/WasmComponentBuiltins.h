@@ -173,6 +173,46 @@ void* ComponentStringToJSString(Instance* instance, int32_t ptr,
 
 //////////////////////////////////////////////////////////////////////////////
 //
+// Resources.
+
+// The canonical ABI's resource.new, resource.rep, and resource.drop, for the
+// resource type with ResourceTypeId `resourceType`. `selfRef` is the
+// WasmComponentInstanceObject. ComponentResourceRep returns the rep.
+// ComponentResourceDrop returns the zero-extended rep if the resource's
+// destructor, if any, should be called with it, and -1 otherwise. Dropping an
+// own handle of an imported resource type calls the Symbol.dispose of its
+// constructor's prototype. These trap where the canonical ABI does, and
+// ComponentResourceDrop also traps if Symbol.dispose throws.
+int32_t ComponentResourceNew(Instance* instance, void* selfRef, int32_t rep,
+                             int32_t resourceType);
+int32_t ComponentResourceRep(Instance* instance, void* selfRef, int32_t handle,
+                             int32_t resourceType);
+int64_t ComponentResourceDrop(Instance* instance, void* selfRef, int32_t handle,
+                              int32_t resourceType);
+
+// ToComponentValue for an own or borrow of `resourceType`, returning its handle
+// in the instance's table. Throws unless the value is a resource of the type,
+// and traps if the table is full.
+int32_t ComponentJSValueToResource(Instance* instance, void* selfRef,
+                                   void* valueRef, int32_t resourceType,
+                                   int32_t borrow);
+// ToJSValue for an own or borrow of `resourceType`, from its handle in the
+// instance's table. An own is removed from the table, and a borrow is lent to
+// the current call. Traps for a bad handle.
+void* ComponentResourceToJSValue(Instance* instance, void* selfRef,
+                                 int32_t handle, int32_t resourceType,
+                                 int32_t borrow);
+
+// Begins and ends a call out of the instance, which borrowed handles are lent
+// to.
+int32_t ComponentPushCallScope(Instance* instance, void* selfRef);
+void ComponentPopCallScope(Instance* instance, void* selfRef);
+// Traps unless the handles lent to the current call into the instance have
+// been dropped.
+int32_t ComponentCheckBorrowsDropped(Instance* instance, void* selfRef);
+
+//////////////////////////////////////////////////////////////////////////////
+//
 // Traps and exceptions.
 
 // Reasons for ComponentTrap. We could add new cases to wasm::Trap for each of
@@ -183,6 +223,7 @@ enum class AdapterTrap : int32_t {
   UncaughtException,
   ImportException,
   BadDiscriminant,
+  MayNotLeave,
 };
 
 // Traps for the given AdapterTrap reason. Always fails.

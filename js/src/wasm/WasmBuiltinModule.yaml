@@ -1015,6 +1015,120 @@
   fail_mode: FailOnInvalidRef
   uses_memory: false
 
+# Resources.
+- op: ComponentResourceNew
+  symbolic_address:
+    name: ComponentResourceNew
+    type: Args_Int32_GeneralGeneralInt32Int32
+    needs_thunk: true
+  entry: ComponentResourceNew
+  export: componentResourceNew
+  params:
+    - 'externref'
+    - 'i32'
+    - 'i32'
+  result: 'i32'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
+- op: ComponentResourceRep
+  symbolic_address:
+    name: ComponentResourceRep
+    type: Args_Int32_GeneralGeneralInt32Int32
+    needs_thunk: true
+  entry: ComponentResourceRep
+  export: componentResourceRep
+  params:
+    - 'externref'
+    - 'i32'
+    - 'i32'
+  result: 'i32'
+  fail_mode: FailOnInstanceFlag
+  uses_memory: false
+
+- op: ComponentResourceDrop
+  symbolic_address:
+    name: ComponentResourceDrop
+    type: Args_Int64_GeneralGeneralInt32Int32
+    needs_thunk: true
+  entry: ComponentResourceDrop
+  export: componentResourceDrop
+  params:
+    - 'externref'
+    - 'i32'
+    - 'i32'
+  result: 'i64'
+  fail_mode: FailOnInstanceFlag
+  uses_memory: false
+
+- op: ComponentJSValueToResource
+  symbolic_address:
+    name: ComponentJSValueToResource
+    type: Args_Int32_GeneralGeneralGeneralInt32Int32
+    needs_thunk: true
+  entry: ComponentJSValueToResource
+  export: componentJSValueToResource
+  params:
+    - 'externref'
+    - 'externref'
+    - 'i32'
+    - 'i32'
+  result: 'i32'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
+- op: ComponentResourceToJSValue
+  symbolic_address:
+    name: ComponentResourceToJSValue
+    type: Args_General_GeneralGeneralInt32Int32Int32
+    needs_thunk: true
+  entry: ComponentResourceToJSValue
+  export: componentResourceToJSValue
+  params:
+    - 'externref'
+    - 'i32'
+    - 'i32'
+    - 'i32'
+  result: 'externref'
+  fail_mode: FailOnInvalidRef
+  uses_memory: false
+
+- op: ComponentPushCallScope
+  symbolic_address:
+    name: ComponentPushCallScope
+    type: Args_Int32_GeneralGeneral
+    needs_thunk: true
+  entry: ComponentPushCallScope
+  export: componentPushCallScope
+  params:
+    - 'externref'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
+- op: ComponentPopCallScope
+  symbolic_address:
+    name: ComponentPopCallScope
+    type: Args_Void_GeneralGeneral
+    needs_thunk: true
+  entry: ComponentPopCallScope
+  export: componentPopCallScope
+  params:
+    - 'externref'
+  fail_mode: Infallible
+  uses_memory: false
+
+- op: ComponentCheckBorrowsDropped
+  symbolic_address:
+    name: ComponentCheckBorrowsDropped
+    type: Args_Int32_GeneralGeneral
+    needs_thunk: true
+  entry: ComponentCheckBorrowsDropped
+  export: componentCheckBorrowsDropped
+  params:
+    - 'externref'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
 # Traps and exceptions.
 - op: ComponentTrap
   symbolic_address:

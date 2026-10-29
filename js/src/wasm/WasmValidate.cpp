@@ -7169,11 +7169,11 @@ static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
       !CheckCanAddItem(d, *c, externDesc.sort())) {
     return false;
   }
-  if (externDesc.sort() == ComponentSort::Type) {
-    ComponentType t = externDesc.asType();
-    if (t.kind() == ComponentTypeKind::Resource) {
-      return d.fail("cannot import a type equal to a defined resource type");
-    }
+  // Imports precede the definitions of the component, so they cannot refer to
+  // its resource types.
+  if (externDesc.refersToDefinedResource()) {
+    return d.fail(
+        "an import cannot refer to a resource type defined in the component");
   }
 
   bool duplicate;

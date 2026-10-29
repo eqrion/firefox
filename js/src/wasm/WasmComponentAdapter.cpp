@@ -94,64 +94,49 @@ using ValueLocVector = Vector<ValueLoc, 8, SystemAllocPolicy>;
 //
 // Canonical ABI types.
 
-[[nodiscard]] static bool IsSupportedVariant(const ComponentType& type);
-
-static bool IsSupportedAdapterType(const ComponentType& type) {
+// Whether a value of `type` can contain a borrow.
+static bool ContainsBorrow(const ComponentType& type) {
+  auto containsBorrow = [](const mozilla::Maybe<ComponentType>& t) {
+    return t && ContainsBorrow(*t);
+  };
   switch (type.kind()) {
-    case ComponentTypeKind::Variant:
-    case ComponentTypeKind::Enum:
-    case ComponentTypeKind::Option:
-    case ComponentTypeKind::Result:
-      return IsSupportedVariant(type);
-    case ComponentTypeKind::Bool:
-    case ComponentTypeKind::F32:
-    case ComponentTypeKind::F64:
-    case ComponentTypeKind::Char:
-    case ComponentTypeKind::S8:
-    case ComponentTypeKind::U8:
-    case ComponentTypeKind::S16:
-    case ComponentTypeKind::U16:
-    case ComponentTypeKind::S32:
-    case ComponentTypeKind::U32:
-    case ComponentTypeKind::S64:
-    case ComponentTypeKind::U64:
-    case ComponentTypeKind::String:
-    case ComponentTypeKind::Flags:
+    case ComponentTypeKind::Borrow:
       return true;
     case ComponentTypeKind::List:
-      return IsSupportedAdapterType(type.asList());
+      return ContainsBorrow(type.asList());
     case ComponentTypeKind::Tuple:
-      for (const ComponentType& item : type.asTuple()) {
-        if (!IsSupportedAdapterType(item)) {
-          return false;
-        }
-      }
-      return true;
+      return std::any_of(
+          type.asTuple().begin(), type.asTuple().end(),
+          [](const ComponentType& t) { return ContainsBorrow(t); });
     case ComponentTypeKind::Record:
-      for (const ComponentRecordField& field : type.asRecord()) {
-        if (!IsSupportedAdapterType(field.type)) {
-          return false;
-        }
-      }
-      return true;
+      return std::any_of(
+          type.asRecord().begin(), type.asRecord().end(),
+          [](const ComponentRecordField& f) { return ContainsBorrow(f.type); });
+    case ComponentTypeKind::Variant:
+      return std::any_of(type.asVariant().begin(), type.asVariant().end(),
+                         [&](const ComponentVariantCase& c) {
+                           return containsBorrow(c.type);
+                         });
+    case ComponentTypeKind::Option:
+      return ContainsBorrow(type.asOption());
+    case ComponentTypeKind::Result:
+      return containsBorrow(type.asResult().type) ||
+             containsBorrow(type.asResult().errorType);
     default:
       return false;
   }
 }
 
-// Throw an error if the adapter isn't supported yet.
-[[nodiscard]] static bool CheckSupportedAdapterFuncType(
-    JSContext* cx, const ComponentFuncType& funcType) {
-  bool supported = funcType.resultType.isNothing() ||
-                   IsSupportedAdapterType(*funcType.resultType);
-  for (const ComponentType& type : funcType.paramTypes) {
-    supported = supported && IsSupportedAdapterType(type);
-  }
-  if (!supported) {
-    JS_ReportErrorASCII(cx, "component function type is not supported yet");
-    return false;
-  }
-  return true;
+static bool ParamsContainBorrow(const ComponentFuncType& funcType) {
+  return std::any_of(funcType.paramTypes.begin(), funcType.paramTypes.end(),
+                     [](const ComponentType& t) { return ContainsBorrow(t); });
+}
+
+// The resource type of an own or borrow.
+static ResourceTypeId ResourceTypeOf(const Component& component,
+                                     const ComponentType& type) {
+  return component.resourceTypeId(
+      type.kind() == ComponentTypeKind::Own ? type.asOwn() : type.asBorrow());
 }
 
 // Gets the tuple of a function's params if the canonical ABI passes them in
@@ -331,19 +316,6 @@ using VariantCaseVector = Vector<VariantCase, 4, SystemAllocPolicy>;
   }
 }
 
-[[nodiscard]] static bool IsSupportedVariant(const ComponentType& type) {
-  VariantCaseVector cases;
-  if (!GetVariantCases(type, &cases)) {
-    return false;
-  }
-  for (const VariantCase& c : cases) {
-    if (c.type && !IsSupportedAdapterType(*c.type)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // The location of the payload of the variant at `loc`.
 static ValueLoc GetPayloadLoc(const ComponentType& type, const ValueLoc& loc) {
   if (loc.inMemory()) {
@@ -384,6 +356,7 @@ class MOZ_STACK_CLASS AdapterBuilder {
   Rooted<ImportValues> imports_;
   uint32_t adapterFuncIndex_ = UINT32_MAX;
   uint32_t liftCallEnteredGuestGlobal_ = UINT32_MAX;
+  uint32_t mayLeaveGlobal_ = UINT32_MAX;
   uint32_t numParams_ = 0;
   ValTypeVector locals_;
   Bytes code_;
@@ -416,6 +389,11 @@ class MOZ_STACK_CLASS AdapterBuilder {
       Handle<WasmComponentInstanceObject*> instanceObj);
   [[nodiscard]] bool addLiftCallEnteredGuestGlobal(
       Handle<WasmComponentInstanceObject*> instanceObj);
+
+  // Imports a global object of the component instance, and sets `globalIndex`
+  // to its index.
+  [[nodiscard]] bool importGlobal(WasmGlobalObject* global,
+                                  uint32_t* globalIndex);
 
   JSContext* cx() const { return cx_; }
 
@@ -629,6 +607,16 @@ class MOZ_STACK_CLASS AdapterBuilder {
   // bytes at `ptr` are in memory.
   void emitCheckRange(Local ptr, Local count, uint32_t elemSize,
                       uint32_t alignment);
+
+  // Sets the canonical ABI's may_leave, which is cleared while calling realloc
+  // and post-return.
+  void emitSetMayLeave(bool mayLeave);
+  // Traps unless may_leave is set:
+  //
+  //   (if (i32.eqz (global.get $mayLeave))
+  //     (call $ComponentTrap (i32.const MayNotLeave))
+  //     unreachable)
+  void emitCheckMayLeave();
 };
 
 }  // namespace
@@ -653,6 +641,10 @@ bool AdapterBuilder::init(Handle<WasmComponentInstanceObject*> instanceObj) {
     return false;
   }
 
+  if (!importGlobal(instanceObj->instance().mayLeaveGlobal(),
+                    &mayLeaveGlobal_)) {
+    return false;
+  }
   return true;
 }
 
@@ -674,17 +666,21 @@ bool AdapterBuilder::addSelfInstanceGlobal(
 
 bool AdapterBuilder::addLiftCallEnteredGuestGlobal(
     Handle<WasmComponentInstanceObject*> instanceObj) {
-  Rooted<WasmGlobalObject*> enteredGuest(
-      cx_, instanceObj->instance().liftCallEnteredGuestGlobal());
-  liftCallEnteredGuestGlobal_ = codeMeta_->globals.length();
+  return importGlobal(instanceObj->instance().liftCallEnteredGuestGlobal(),
+                      &liftCallEnteredGuestGlobal_);
+}
+
+bool AdapterBuilder::importGlobal(WasmGlobalObject* global,
+                                  uint32_t* globalIndex) {
+  Rooted<WasmGlobalObject*> globalObj(cx_, global);
+  *globalIndex = codeMeta_->globals.length();
   if (!moduleMeta_->addImportedGlobal(
-          GlobalType(ValType::I32, /*isMutable=*/true), CacheableName(),
+          GlobalType(global->type(), global->isMutable()), CacheableName(),
           CacheableName()) ||
-      !imports_.get().appendGlobal(enteredGuest)) {
+      !imports_.get().appendGlobal(globalObj)) {
     ReportOutOfMemory(cx_);
     return false;
   }
-
   return true;
 }
 
@@ -1163,6 +1159,19 @@ void AdapterBuilder::emitCheckRange(Local ptr, Local count, uint32_t elemSize,
   callBuiltin(Id::ComponentCheckRange);
 }
 
+void AdapterBuilder::emitSetMayLeave(bool mayLeave) {
+  i32Const(mayLeave);
+  globalSet(mayLeaveGlobal_);
+}
+
+void AdapterBuilder::emitCheckMayLeave() {
+  globalGet(mayLeaveGlobal_);
+  op(Op::I32Eqz);
+  block(Op::If);
+  trap(AdapterTrap::MayNotLeave);
+  end();
+}
+
 //////////////////////////////////////////////////////////////////////////////
 //
 // LiftLowerBuilder.
@@ -1172,12 +1181,14 @@ namespace {
 // Builds the adapter of a lifted or lowered function, which converts values
 // between JS and the canonical ABI with the function's canonical options.
 class MOZ_STACK_CLASS LiftLowerBuilder : public AdapterBuilder {
+  const Component& component_;
   ComponentStringEncoding stringEncoding_ = ComponentStringEncoding::UTF8;
   // The realloc function, or UINT32_MAX if there is none.
   uint32_t realloc_ = UINT32_MAX;
 
  public:
-  explicit LiftLowerBuilder(JSContext* cx) : AdapterBuilder(cx) {}
+  LiftLowerBuilder(JSContext* cx, const Component& component)
+      : AdapterBuilder(cx), component_(component) {}
 
   // Imports the memory and functions of the canonical options, and sets up
   // `postReturnFuncIndex` with its function index if it is present.
@@ -1231,8 +1242,10 @@ class MOZ_STACK_CLASS LiftLowerBuilder : public AdapterBuilder {
   // Calls realloc, with `emitOld` emitting its first two arguments, and stores
   // the result in `ptr`. This is written `(realloc ...)` in comments:
   //
+  //   (global.set $mayLeave (i32.const 0))
   //   (local.set $ptr (call $realloc old-ptr old-size (i32.const alignment)
   //                                  (local.get $newSize)))
+  //   (global.set $mayLeave (i32.const 1))
   template <typename F>
   void emitRealloc(F emitOld, int32_t alignment, Local newSize, Local ptr);
   // Allocate new memory in the guest (calls `realloc` with null old pointer).
@@ -1337,18 +1350,24 @@ bool LiftLowerBuilder::importCanonOpts(
 //     (global.set $enteredGuest (i32.const 1))
 //     ;; callGuest
 //     (local.set $result (call $callee (local.get flat-param)*))  ;; or $ptr
+//     ;; if the params contain a borrow
+//     (call $ComponentCheckBorrowsDropped (global.get $self))
 //     ;; with a result pointer
 //     (call $ComponentCheckRange $result (i32.const 1) (i32.const size)
 //                                (i32.const align))
 //     ;; ToJSValue for the result, from $result or the memory it points to
 //     (local.set $jsResult ...)
-//     ;; callGuest, if there is a post-return
+//     ;; if there is a post-return
+//     (global.set $mayLeave (i32.const 0))
+//     ;; callGuest
 //     (call $post-return $result)
+//     (global.set $mayLeave (i32.const 1))
 //     ;; for a `result`, where emitToJSValueResultUnwrapped set $isError
 //     (if $isError
 //       (global.set $enteredGuest (i32.const 0))
 //       (call $ComponentThrowError $jsResult)
 //       unreachable)
+//
 //     (local.get $jsResult)
 //   )
 bool LiftLowerBuilder::emitLiftAdapter(
@@ -1428,6 +1447,10 @@ bool LiftLowerBuilder::emitLiftAdapter(
   if (calleeResultType) {
     localSet(calleeResult);
   }
+  if (ParamsContainBorrow(funcType)) {
+    selfGet();
+    callBuiltin(Id::ComponentCheckBorrowsDropped);
+  }
 
   // Convert the core wasm result to a JS return value.
   Local jsResult;
@@ -1463,11 +1486,13 @@ bool LiftLowerBuilder::emitLiftAdapter(
 
   // Call the post return function, if any.
   if (postReturnFuncIndex) {
+    emitSetMayLeave(false);
     callGuest(*postReturnFuncIndex, mozilla::Nothing(), [&]() {
       if (calleeResultType) {
         localGet(calleeResult);
       }
     });
+    emitSetMayLeave(true);
   }
 
   // If the lifted function returns result, we need to see if the result was an
@@ -1539,6 +1564,9 @@ bool LiftLowerBuilder::emitToJSValueResultUnwrapped(const ComponentType& type,
 // calls the host function with one externref for each parameter:
 //
 //   (func (param flat-param)* (param $retptr i32)? (result flat-result)?
+//     ;; emitCheckMayLeave()
+//     ;; if the params contain a borrow, which are lent to the call
+//     (call $ComponentPushCallScope (global.get $self))
 //     ;; with more than MaxFlatParams flat params, the only flat param
 //     ;; points to the params
 //     (call $ComponentCheckRange $ptr (i32.const 1) (i32.const size)
@@ -1552,6 +1580,8 @@ bool LiftLowerBuilder::emitToJSValueResultUnwrapped(const ComponentType& type,
 //         ;; for a `result`, the `ok` case with $jsResult as its payload
 //         ;; otherwise, ToComponentValue for $jsResult
 //         ;; into a flat local or to $retptr
+//       ;; if the params contain a borrow
+//       (call $ComponentPopCallScope (global.get $self))
 //       (return (local.get $flatResult)?)
 //     end
 //     ;; the host function threw
@@ -1560,6 +1590,8 @@ bool LiftLowerBuilder::emitToJSValueResultUnwrapped(const ComponentType& type,
 //     ;; trapIfThrow(ImportException)
 //       (local.set $jsError (call $ComponentExceptionJSValue $exn))
 //       ;; the `error` case with $jsError as its payload
+//     ;; if the params contain a borrow
+//     (call $ComponentPopCallScope (global.get $self))
 //     (return (local.get $flatResult)?)
 //     ;; otherwise
 //     drop
@@ -1573,6 +1605,13 @@ bool LiftLowerBuilder::emitLowerAdapter(
   const FlattenedFuncType& flattenedFuncType =
       loweredFunc.coreFlattenedFuncType;
   const FuncType& coreFuncType = flattenedFuncType.coreFuncTypeDef->funcType();
+
+  bool lendsBorrows = ParamsContainBorrow(funcType);
+  emitCheckMayLeave();
+  if (lendsBorrows) {
+    selfGet();
+    callBuiltin(Id::ComponentPushCallScope);
+  }
 
   // If there are too many params, they get passed as a tuple stored in memory.
   mozilla::Maybe<ComponentType> paramTuple;
@@ -1653,7 +1692,12 @@ bool LiftLowerBuilder::emitLowerAdapter(
   bool isResult = funcType.resultType &&
                   funcType.resultType->kind() == ComponentTypeKind::Result;
 
+  // Handles lent to the call are returned once its result is lowered.
   auto emitReturn = [&]() {
+    if (lendsBorrows) {
+      selfGet();
+      callBuiltin(Id::ComponentPopCallScope);
+    }
     if (flatResultType) {
       localGet(flatResult);
     }
@@ -1828,6 +1872,15 @@ bool LiftLowerBuilder::emitToComponentValue(const ComponentType& type,
     case ComponentTypeKind::Result:
       return emitToComponentValueVariant(type, jsValue, loc,
                                          /*parentIsOption=*/parentIsOption);
+    case ComponentTypeKind::Own:
+    case ComponentTypeKind::Borrow:
+      selfGet();
+      localGet(jsValue);
+      i32Const(int32_t(ResourceTypeOf(component_, type).index()));
+      i32Const(kind == ComponentTypeKind::Borrow);
+      callBuiltin(Id::ComponentJSValueToResource);
+      emitSetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
+      return true;
     case ComponentTypeKind::S8:
     case ComponentTypeKind::U8:
     case ComponentTypeKind::S16:
@@ -1893,6 +1946,14 @@ bool LiftLowerBuilder::emitToJSValue(const ComponentType& type,
     case ComponentTypeKind::Option:
     case ComponentTypeKind::Result:
       return emitToJSValueVariant(type, loc, /*parentIsOption=*/parentIsOption);
+    case ComponentTypeKind::Own:
+    case ComponentTypeKind::Borrow:
+      selfGet();
+      emitGetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
+      i32Const(int32_t(ResourceTypeOf(component_, type).index()));
+      i32Const(kind == ComponentTypeKind::Borrow);
+      callBuiltin(Id::ComponentResourceToJSValue);
+      return true;
     case ComponentTypeKind::S8:
     case ComponentTypeKind::U8:
     case ComponentTypeKind::S16:
@@ -1911,12 +1972,14 @@ template <typename F>
 void LiftLowerBuilder::emitRealloc(F emitOld, int32_t alignment, Local newSize,
                                    Local ptr) {
   MOZ_ASSERT(realloc_ != UINT32_MAX);
+  emitSetMayLeave(false);
   callGuest(realloc_, mozilla::Some(ValType::I32), [&]() {
     emitOld();
     i32Const(alignment);
     localGet(newSize);
   });
   localSet(ptr);
+  emitSetMayLeave(true);
 }
 
 void LiftLowerBuilder::emitAllocate(int32_t alignment, Local size, Local ptr) {
@@ -2939,19 +3002,25 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
   auto restoreEnteredGuest = mozilla::MakeScopeExit(
       [&] { instance.setLiftCallEnteredGuest(outerEnteredGuest); });
 
+  // The call is a call scope that the handles borrowed by its parameters are
+  // lent for, which also ends any call scopes left by a failure.
+  size_t callScopeDepth = instance.callScopeDepth();
+  if (!instance.pushCallScope()) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
   // Call the real lifted function adapter, catching all errors including traps
   // here.
-  if (Call(cx, adapter, UndefinedHandleValue, adapterArgs, args.rval())) {
-    return true;
-  }
+  bool ok = Call(cx, adapter, UndefinedHandleValue, adapterArgs, args.rval());
+  instance.popCallScopesTo(callScopeDepth);
 
   // Traps or any exception after the lift entered the guest result in lockdown
   // state.
-  if (IsPendingTrap(cx) || instance.liftCallEnteredGuest()) {
+  if (!ok && (IsPendingTrap(cx) || instance.liftCallEnteredGuest())) {
     instance.setTrapped();
   }
-
-  return false;
+  return ok;
 }
 
 bool wasm::CreateLiftedFunction(
@@ -2960,10 +3029,6 @@ bool wasm::CreateLiftedFunction(
     const ComponentCanonOptValues& opts, Handle<JSAtom*> name,
     MutableHandleFunction result) {
   const ComponentFuncType& funcType = liftedFunc.funcTypeDef().asFunc();
-  if (!CheckSupportedAdapterFuncType(cx, funcType)) {
-    return false;
-  }
-
   ValTypeVector params, results;
   if (!params.appendN(ValType(RefType::extern_()),
                       funcType.paramTypes.length()) ||
@@ -2973,7 +3038,7 @@ bool wasm::CreateLiftedFunction(
   }
 
   RootedFunction adapter(cx);
-  LiftLowerBuilder b(cx);
+  LiftLowerBuilder b(cx, instanceObj->instance().component());
   uint32_t calleeIndex;
   mozilla::Maybe<uint32_t> postReturnFuncIndex;
   if (!b.init(instanceObj) || !b.addLiftCallEnteredGuestGlobal(instanceObj) ||
@@ -3007,10 +3072,6 @@ bool wasm::CreateLoweredFunction(
     const ComponentFuncType& funcType,
     const ComponentLoweredFuncDesc& loweredFunc, HandleObject hostCallable,
     const ComponentCanonOptValues& opts, MutableHandleFunction result) {
-  if (!CheckSupportedAdapterFuncType(cx, funcType)) {
-    return false;
-  }
-
   ValTypeVector hostParams, hostResults;
   if (!hostParams.appendN(ValType(RefType::extern_()),
                           funcType.paramTypes.length()) ||
@@ -3020,7 +3081,7 @@ bool wasm::CreateLoweredFunction(
     return false;
   }
 
-  LiftLowerBuilder b(cx);
+  LiftLowerBuilder b(cx, instanceObj->instance().component());
   uint32_t hostIndex;
   mozilla::Maybe<uint32_t> postReturnFuncIndex;
   if (!b.init(instanceObj) ||
@@ -3035,6 +3096,96 @@ bool wasm::CreateLoweredFunction(
     return false;
   }
   MOZ_ASSERT(!postReturnFuncIndex);
+  return true;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+//
+// LiftLowerBuilder.
+
+namespace {
+
+// Builds the adapter for a resource builtin.
+class MOZ_STACK_CLASS ResourceBuiltinBuilder : public AdapterBuilder {
+ public:
+  ResourceBuiltinBuilder(JSContext* cx) : AdapterBuilder(cx) {}
+
+  [[nodiscard]] bool emitBuiltin(ComponentResourceBuiltin::Kind kind,
+                                 ResourceTypeId resourceType,
+                                 const TypeDef& coreFuncType,
+                                 HandleFunction dtor, uint32_t dtorIndex);
+};
+
+}  // namespace
+
+bool ResourceBuiltinBuilder::emitBuiltin(ComponentResourceBuiltin::Kind kind,
+                                         ResourceTypeId resourceType,
+                                         const TypeDef& coreFuncType,
+                                         HandleFunction dtor,
+                                         uint32_t dtorIndex) {
+  MOZ_ASSERT_IF(dtor, kind == ComponentResourceBuiltin::Kind::ResourceDrop);
+
+  selfGet();
+  localGet(Local(0));
+  i32Const(int32_t(resourceType.index()));
+  switch (kind) {
+    case ComponentResourceBuiltin::Kind::ResourceNew:
+      callBuiltin(Id::ComponentResourceNew);
+      break;
+    case ComponentResourceBuiltin::Kind::ResourceRep:
+      callBuiltin(Id::ComponentResourceRep);
+      break;
+    case ComponentResourceBuiltin::Kind::ResourceDrop:
+      callBuiltin(Id::ComponentResourceDrop);
+      if (!dtor) {
+        op(Op::Drop);
+        break;
+      }
+      Local rep = addLocal(ValType::I64);
+      localSet(rep);
+      localGet(rep);
+      zero(ValType::I64);
+      op(Op::I64GeS);
+      block(Op::If);
+      callGuest(dtorIndex, mozilla::Nothing(), [&]() {
+        localGet(rep);
+        op(Op::I32WrapI64);
+      });
+      end();
+      break;
+  }
+  return true;
+}
+
+// Generates the core function for a resource builtin, which calls the builtin
+// module function for it, and for resource.drop, the destructor:
+//
+//   (func (param $arg i32) (result i32)?
+//     ;; resource.new and resource.rep
+//     (call $ComponentResourceNew (global.get $self) $arg (i32.const rt))
+//     (call $ComponentResourceRep (global.get $self) $arg (i32.const rt))
+//     ;; resource.drop
+//     (local.set $rep
+//       (call $ComponentResourceDrop (global.get $self) $arg (i32.const rt)))
+//     (if (i64.ge_s $rep (i64.const 0))  ;; with a destructor
+//       ;; callGuest
+//       (call $dtor (i32.wrap_i64 $rep)))
+//   )
+bool wasm::CreateResourceBuiltinFunction(
+    JSContext* cx, Handle<WasmComponentInstanceObject*> instanceObj,
+    ComponentResourceBuiltin::Kind kind, ResourceTypeId resourceType,
+    const TypeDef& coreFuncType, HandleFunction dtor,
+    MutableHandleFunction result) {
+  ResourceBuiltinBuilder b(cx);
+  uint32_t dtorIndex = UINT32_MAX;
+  if (!b.init(instanceObj) || (dtor && !b.importWasmFunc(dtor, &dtorIndex)) ||
+      !b.defineAdapterFuncWithType(coreFuncType) ||
+      !b.emitBuiltin(kind, resourceType, coreFuncType, dtor, dtorIndex) ||
+      !b.finish(result)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
   return true;
 }
 

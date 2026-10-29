@@ -425,6 +425,56 @@ bool ComponentType::func(ComponentFuncType&& inner, ComponentType* type) {
   return true;
 }
 
+bool ComponentType::refersToDefinedResource() const {
+  return typeDef_ && typeDef_->refersToDefinedResource();
+}
+
+static bool RefersToDefinedResource(const mozilla::Maybe<ComponentType>& type) {
+  return type && type->refersToDefinedResource();
+}
+
+ComponentTypeDef::ComponentTypeDef(ComponentTypeSchema&& schema)
+    : schema_(std::move(schema)) {
+  auto any = [](const auto& items, auto refers) {
+    return std::any_of(items.begin(), items.end(), refers);
+  };
+  refersToDefinedResource_ = schema_.match(
+      [](const mozilla::Nothing&) { return false; },
+      [](const ComponentType& t) { return t.refersToDefinedResource(); },
+      [&](const ComponentRecordFieldVector& fields) {
+        return any(fields, [](const ComponentRecordField& f) {
+          return f.type.refersToDefinedResource();
+        });
+      },
+      [&](const ComponentVariantCaseVector& cases) {
+        return any(cases, [](const ComponentVariantCase& c) {
+          return RefersToDefinedResource(c.type);
+        });
+      },
+      [&](const ComponentTypeVector& types) {
+        return any(types, [](const ComponentType& t) {
+          return t.refersToDefinedResource();
+        });
+      },
+      [](const CacheableNameVector&) { return false; },
+      [](const ComponentResultType& r) {
+        return RefersToDefinedResource(r.type) ||
+               RefersToDefinedResource(r.errorType);
+      },
+      [&](const ComponentFuncType& f) {
+        return RefersToDefinedResource(f.resultType) ||
+               any(f.paramTypes, [](const ComponentType& t) {
+                 return t.refersToDefinedResource();
+               });
+      },
+      [](const ComponentResourceType&) { return true; },
+      [&](const ComponentInstanceType& i) {
+        return any(i.exports(), [](const ComponentInstanceTypeExport& e) {
+          return e.desc.refersToDefinedResource();
+        });
+      });
+}
+
 bool ComponentType::resource(ComponentResourceType&& inner,
                              ComponentType* type) {
   ComponentTypeDef* def =
@@ -1390,6 +1440,10 @@ bool Component::addImport(ComponentImport&& import) {
   ComponentSort sort = import.externDesc().sort();
   MOZ_ASSERT(ComponentSortValidForExternDesc(sort));
 
+  if (!addImportedResourceTypes(import.externDesc())) {
+    return false;
+  }
+
   // Add import to imports vector
   uint32_t importIndex = imports_.length();
   if (!imports_.append(std::move(import))) {
@@ -1452,9 +1506,65 @@ const ComponentExport& Component::getExportByName(
   return exports_[p->value()];
 }
 
+bool Component::addResourceType(const ComponentType& type) {
+  MOZ_ASSERT(type.kind() == ComponentTypeKind::Resource ||
+             type.kind() == ComponentTypeKind::SubResource);
+  auto p = resourceTypeIds_.lookupForAdd(type.typeDef().get());
+  MOZ_ASSERT(!p);
+  return resourceTypeIds_.add(p, type.typeDef().get(),
+                              ResourceTypeId(resourceTypes_.length())) &&
+         resourceTypes_.append(type);
+}
+
+bool Component::aliasResourceType(const ComponentType& alias,
+                                  const ComponentType& type) {
+  ResourceTypeId id = resourceTypeId(type);
+  auto p = resourceTypeIds_.lookupForAdd(alias.typeDef().get());
+  return p || resourceTypeIds_.add(p, alias.typeDef().get(), id);
+}
+
+ResourceTypeId Component::resourceTypeId(const ComponentType& type) const {
+  auto p = resourceTypeIds_.lookup(type.typeDef().get());
+  MOZ_RELEASE_ASSERT(p);
+  return p->value();
+}
+
+bool Component::addImportedResourceTypes(const ComponentExternDesc& desc) {
+  switch (desc.sort()) {
+    case ComponentSort::Type: {
+      ComponentType type = desc.asType();
+      if (type.kind() == ComponentTypeKind::SubResource &&
+          !resourceTypeIds_.has(type.typeDef().get())) {
+        return addResourceType(type);
+      }
+      return true;
+    }
+    case ComponentSort::Instance:
+      for (const ComponentInstanceTypeExport& exp :
+           desc.asInstance().asInstance().exports()) {
+        if (!addImportedResourceTypes(exp.desc)) {
+          return false;
+        }
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
 bool Component::addExport(ComponentExport&& exp) {
   ComponentSort sort = exp.externDesc().sort();
   MOZ_ASSERT(ComponentSortValidForExternDesc(sort));
+
+  // An exported resource type may be ascribed a new (sub resource) bound, which
+  // is still the exported resource type.
+  if (sort == ComponentSort::Type) {
+    ComponentType type = exp.externDesc().asType();
+    if (type.kind() == ComponentTypeKind::SubResource &&
+        !aliasResourceType(type, getType(exp.item().index))) {
+      return false;
+    }
+  }
 
   // Add export to exports vector
   uint32_t exportIndex = exports_.length();
@@ -1803,6 +1913,10 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   TraceEdge(trc, &object_, "wasm component instance object");
   coreInstanceExports_.trace(trc);
   TraceEdge(trc, &liftCallEnteredGuestGlobal_, "entered guest global");
+  TraceEdge(trc, &mayLeaveGlobal_, "may leave global");
+  handles_.trace(trc);
+  hostResourceCtors_.trace(trc);
+  hostResourceDisposers_.trace(trc);
 }
 
 bool ComponentInstance::liftCallEnteredGuest() const {
@@ -1812,6 +1926,60 @@ bool ComponentInstance::liftCallEnteredGuest() const {
 void ComponentInstance::setLiftCallEnteredGuest(bool entered) {
   *static_cast<int32_t*>(liftCallEnteredGuestGlobal_->addressOfCell()) =
       entered;
+}
+
+bool ComponentInstance::mayLeave() const {
+  return mayLeaveGlobal_->cell().i32_ != 0;
+}
+
+void ComponentInstance::popCallScope() {
+  for (uint32_t index : callScopes_.back().lentHandles) {
+    ComponentResourceHandle* handle = handles_.get(index);
+    MOZ_ASSERT(handle && handle->numLends > 0);
+    handle->numLends--;
+  }
+  callScopes_.popBack();
+}
+
+void ComponentInstance::popCallScopesTo(size_t depth) {
+  while (callScopes_.length() > depth) {
+    popCallScope();
+  }
+}
+
+void ComponentResourceHandle::trace(JSTracer* trc) {
+  TraceEdge(trc, &hostValue, "component resource handle host value");
+}
+
+bool ComponentHandleTable::add(ComponentResourceHandle&& handle,
+                               uint32_t* index) {
+  if (!free_.empty()) {
+    *index = free_.popCopy();
+    handles_[*index] = std::move(handle);
+    return true;
+  }
+  if (handles_.length() > MaxLength) {
+    *index = 0;
+    return true;
+  }
+  // Every index can be freed, so reserve room for it in the free list.
+  *index = handles_.length();
+  return free_.reserve(handles_.length()) && handles_.append(std::move(handle));
+}
+
+ComponentResourceHandle* ComponentHandleTable::get(uint32_t index) {
+  if (index == 0 || index >= handles_.length() || handles_[index].isFree()) {
+    return nullptr;
+  }
+  return &handles_[index];
+}
+
+void ComponentHandleTable::remove(uint32_t index,
+                                  ComponentResourceHandle* removed) {
+  MOZ_ASSERT(get(index));
+  *removed = std::move(handles_[index]);
+  handles_[index] = ComponentResourceHandle();
+  free_.infallibleAppend(index);
 }
 
 // The JS-API's "find an accessor".
@@ -1870,6 +2038,94 @@ static bool NeedsImportsObject(const Component& component) {
   return false;
 }
 
+// Calls extended slot 0 with the first argument as the receiver, for a method
+// of a host resource.
+static bool CallWithFirstArgAsReceiver(JSContext* cx, unsigned argc,
+                                       Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSFunction& callee = args.callee().as<JSFunction>();
+  MOZ_ASSERT(args.length() >= 1);
+  RootedValue target(cx, callee.getExtendedSlot(0));
+  InvokeArgs targetArgs(cx);
+  if (!targetArgs.init(cx, args.length() - 1)) {
+    return false;
+  }
+  for (size_t i = 1; i < args.length(); i++) {
+    targetArgs[i - 1].set(args[i]);
+  }
+  return Call(cx, target, args[0], targetArgs, args.rval());
+}
+
+// Constructs extended slot 0, for the constructor of a host resource.
+static bool ConstructWithArgs(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSFunction& callee = args.callee().as<JSFunction>();
+  RootedValue target(cx, callee.getExtendedSlot(0));
+  ConstructArgs targetArgs(cx);
+  if (!targetArgs.init(cx, args.length())) {
+    return false;
+  }
+  for (size_t i = 0; i < args.length(); i++) {
+    targetArgs[i].set(args[i]);
+  }
+  RootedObject result(cx);
+  if (!Construct(cx, target, targetArgs, target, &result)) {
+    return false;
+  }
+  args.rval().setObject(*result);
+  return true;
+}
+
+// The state of reading a scope of imports: the component's imports, or an
+// imported instance's exports.
+struct js::wasm::ComponentImportScope {
+  // The object that imports are read from, which is only null for the
+  // component's imports when NeedsImportsObject is false.
+  HandleObject object;
+  // Whether builtins are resolved, which they are for the component's imports.
+  bool resolveBuiltins;
+  // The resource types imported so far in the scope, by name.
+  mozilla::Vector<std::pair<mozilla::Span<const char>, ResourceTypeId>, 4,
+                  SystemAllocPolicy>
+      resourceTypes;
+
+  ComponentImportScope(HandleObject object, bool resolveBuiltins)
+      : object(object), resolveBuiltins(resolveBuiltins) {}
+
+  ResourceTypeId resourceType(mozilla::Span<const char> label) const {
+    for (const auto& [name, resourceType] : resourceTypes) {
+      if (name == label) {
+        return resourceType;
+      }
+    }
+    MOZ_CRASH("validation requires a preceding resource type import");
+  }
+};
+
+static bool ReportBadImportType(JSContext* cx, Handle<JSAtom*> name,
+                                const char* expected) {
+  UniqueChars nameChars = AtomToPrintableString(cx, name);
+  if (nameChars) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_IMPORT_TYPE, nameChars.get(),
+                             expected);
+  }
+  return false;
+}
+
+// Wraps `target` in a native function with `native`, which calls it from
+// extended slot 0.
+static JSObject* WrapCallable(JSContext* cx, JSNative native,
+                              HandleObject target) {
+  JSFunction* wrapper = NewNativeFunction(cx, native, 0, nullptr,
+                                          gc::AllocKind::FUNCTION_EXTENDED);
+  if (!wrapper) {
+    return nullptr;
+  }
+  wrapper->initExtendedSlot(0, ObjectValue(*target));
+  return wrapper;
+}
+
 bool ComponentInstance::readImports(JSContext* cx,
                                     ComponentInstantiation& instantiation,
                                     HandleObject importObj) {
@@ -1880,25 +2136,27 @@ bool ComponentInstance::readImports(JSContext* cx,
   }
 
   JS::RootedVector<JSObject*>& importValues = instantiation.importValues;
-  if (!importValues.resize(component_->imports().length())) {
+  size_t numResourceTypes = component_->resourceTypes().length();
+  if (!importValues.resize(component_->imports().length()) ||
+      !hostResourceCtors_.resize(numResourceTypes) ||
+      !hostResourceDisposers_.resize(numResourceTypes)) {
     ReportOutOfMemory(cx);
     return false;
   }
 
+  ComponentImportScope scope(importObj, /*resolveBuiltins=*/true);
   for (size_t i = 0; i < component_->imports().length(); i++) {
     const ComponentImport& imp = component_->imports()[i];
-    if (!readImport(cx, importObj, imp.name(), imp.externDesc(),
-                    /*resolveBuiltins=*/true, importValues[i])) {
+    if (!readImport(cx, scope, imp.name(), imp.externDesc(), importValues[i])) {
       return false;
     }
   }
   return true;
 }
 
-bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
+bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
                                    const ComponentName& name,
                                    const ComponentExternDesc& desc,
-                                   bool resolveBuiltins,
                                    MutableHandleObject result) {
   AutoCheckRecursionLimit recursion(cx);
   if (!recursion.check(cx)) {
@@ -1908,49 +2166,109 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
   ComponentNameAttributes attrs = name.attributes;
   result.set(nullptr);
 
+  // Type imports are only read if they declare a new resource type, which is
+  // read from a constructor.
+  mozilla::Maybe<ResourceTypeId> resourceType;
   if (desc.sort() == ComponentSort::Type) {
-    if (!desc.asType().isAnyResource()) {
+    ComponentType type = desc.asType();
+    if (type.kind() != ComponentTypeKind::SubResource) {
       return true;
     }
-    JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
-    return false;
-  }
-  if (attrs.contains(ComponentNameAttribute::Constructor) ||
-      attrs.contains(ComponentNameAttribute::Method) ||
-      attrs.contains(ComponentNameAttribute::Static)) {
-    JS_ReportErrorASCII(cx, "resource function imports are not supported yet");
-    return false;
+    resourceType.emplace(component_->resourceTypeId(type));
+    if (!scope.resourceTypes.emplaceBack(name.name.utf8Bytes(),
+                                         *resourceType)) {
+      ReportOutOfMemory(cx);
+      return false;
+    }
+    if (hostResourceCtor(*resourceType)) {
+      return true;
+    }
   }
 
-  Rooted<JSAtom*> jsName(cx, ComponentJSName(cx, name, /*isType=*/false));
+  Rooted<JSAtom*> jsName(
+      cx, ComponentJSName(cx, name, desc.sort() == ComponentSort::Type));
   if (!jsName) {
     return false;
   }
   RootedId nameId(cx, AtomToId(jsName));
 
+  // Functions of a host resource are read from its constructor, rather than
+  // the object of the scope. A method is called with its first argument as
+  // the receiver, and a constructor is constructed.
+  bool isConstructor = attrs.contains(ComponentNameAttribute::Constructor);
+  bool isMethod = attrs.contains(ComponentNameAttribute::Method);
   RootedValue value(cx);
-  bool isGetter = attrs.contains(ComponentNameAttribute::Get);
-  if (resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
+  RootedObject lookupTarget(cx, scope.object);
+  if (scope.resolveBuiltins && IsJSGlobalBuiltin(*component_, name)) {
     value.setObject(*realm_->maybeGlobal());
-  } else if (isGetter || attrs.contains(ComponentNameAttribute::Set)) {
-    if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
+    lookupTarget = nullptr;
+  } else if (isConstructor || isMethod ||
+             attrs.contains(ComponentNameAttribute::Static)) {
+    RootedObject ctor(
+        cx, hostResourceCtor(scope.resourceType(name.resourceName())));
+    MOZ_ASSERT(ctor);
+    if (isConstructor) {
+      value.setObject(*ctor);
+      lookupTarget = nullptr;
+    } else if (isMethod) {
+      RootedValue proto(cx);
+      if (!GetProperty(cx, ctor, ctor, cx->names().prototype, &proto)) {
+        return false;
+      }
+      if (!proto.isObject()) {
+        return ReportBadImportType(cx, jsName, "method of a class");
+      }
+      lookupTarget = &proto.toObject();
+    } else {
+      lookupTarget = ctor;
+    }
+  }
+
+  if (lookupTarget) {
+    bool isGetter = attrs.contains(ComponentNameAttribute::Get);
+    if (isGetter || attrs.contains(ComponentNameAttribute::Set)) {
+      if (!FindAccessor(cx, lookupTarget, nameId, isGetter, &value)) {
+        return false;
+      }
+    } else if (!GetProperty(cx, lookupTarget, lookupTarget, nameId, &value)) {
       return false;
     }
-  } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
-    return false;
+  }
+
+  if (resourceType) {
+    if (!IsCallable(value)) {
+      return ReportBadImportType(cx, jsName, "constructor");
+    }
+    RootedObject ctor(cx, &value.toObject());
+    hostResourceCtors_[resourceType->index()] = ctor;
+
+    // The disposer is captured now, and called when a resource is dropped.
+    RootedValue proto(cx);
+    if (!GetProperty(cx, ctor, ctor, cx->names().prototype, &proto)) {
+      return false;
+    }
+    if (proto.isObject()) {
+      RootedObject protoObj(cx, &proto.toObject());
+      RootedId disposeId(cx,
+                         PropertyKey::Symbol(cx->wellKnownSymbols().dispose));
+      RootedValue dispose(cx);
+      if (!GetProperty(cx, protoObj, protoObj, disposeId, &dispose)) {
+        return false;
+      }
+      if (IsCallable(dispose)) {
+        hostResourceDisposers_[resourceType->index()] = &dispose.toObject();
+      }
+    }
+    return true;
   }
 
   if (desc.sort() == ComponentSort::Instance) {
     if (!value.isObject()) {
-      UniqueChars nameChars = AtomToPrintableString(cx, jsName);
-      if (nameChars) {
-        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                 JSMSG_WASM_BAD_IMPORT_TYPE, nameChars.get(),
-                                 "object");
-      }
-      return false;
+      return ReportBadImportType(cx, jsName, "object");
     }
     RootedObject instanceObj(cx, &value.toObject());
+    ComponentImportScope instanceScope(instanceObj,
+                                       /*resolveBuiltins=*/false);
     Rooted<ArrayObject*> exports(cx, NewDenseEmptyArray(cx));
     if (!exports) {
       return false;
@@ -1958,8 +2276,7 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
     RootedObject exportValue(cx);
     for (const ComponentInstanceTypeExport& exp :
          desc.asInstance().asInstance().exports()) {
-      if (!readImport(cx, instanceObj, exp.name, exp.desc,
-                      /*resolveBuiltins=*/false, &exportValue) ||
+      if (!readImport(cx, instanceScope, exp.name, exp.desc, &exportValue) ||
           !NewbornArrayPush(cx, exports, ObjectOrNullValue(exportValue))) {
         return false;
       }
@@ -1970,10 +2287,18 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
 
   // Validation only allows importing types, functions and instances.
   MOZ_RELEASE_ASSERT(desc.sort() == ComponentSort::Func);
-  if (IsCallable(value)) {
-    result.set(&value.toObject());
+  if (!IsCallable(value) || (isConstructor && !IsConstructor(value))) {
+    return true;
   }
-  return true;
+  RootedObject callable(cx, &value.toObject());
+  if (isConstructor) {
+    result.set(WrapCallable(cx, ConstructWithArgs, callable));
+  } else if (isMethod) {
+    result.set(WrapCallable(cx, CallWithFirstArgAsReceiver, callable));
+  } else {
+    result.set(callable);
+  }
+  return !!result;
 }
 
 bool ComponentInstance::getImportedFunc(JSContext* cx,
@@ -2191,6 +2516,48 @@ bool ComponentInstance::getLoweredFunc(JSContext* cx,
   return true;
 }
 
+bool ComponentInstance::getResourceBuiltinFunc(
+    JSContext* cx, ComponentInstantiation& instantiation,
+    uint32_t coreFuncIndex, const ComponentResourceBuiltin& builtin,
+    MutableHandleValue val) {
+  JS::RootedVector<JSObject*>& loweredFuncs = instantiation.loweredFuncs;
+  if (loweredFuncs[coreFuncIndex]) {
+    val.setObject(*loweredFuncs[coreFuncIndex]);
+    return true;
+  }
+
+  // Dropping an owned resource of a resource type defined by the component
+  // calls its destructor.
+  const ComponentType& resourceType = builtin.resourceType();
+  RootedFunction dtor(cx);
+  if (builtin.kind() == ComponentResourceBuiltin::Kind::ResourceDrop &&
+      resourceType.kind() == ComponentTypeKind::Resource) {
+    mozilla::Maybe<uint32_t> dtorIndex = resourceType.asResource().dtorIndex();
+    if (dtorIndex) {
+      RootedValue dtorValue(cx);
+      if (!getCoreItemJSValue(
+              cx, instantiation,
+              ComponentSortIndex(ComponentSort::CoreFunction, *dtorIndex),
+              &dtorValue)) {
+        return false;
+      }
+      dtor = &dtorValue.toObject().as<JSFunction>();
+    }
+  }
+
+  Rooted<WasmComponentInstanceObject*> instanceObj(cx, object());
+  RootedFunction result(cx);
+  if (!CreateResourceBuiltinFunction(
+          cx, instanceObj, builtin.kind(),
+          component_->resourceTypeId(resourceType),
+          component_->getTypeForCoreFunc(coreFuncIndex), dtor, &result)) {
+    return false;
+  }
+  loweredFuncs[coreFuncIndex].set(result);
+  val.setObject(*result);
+  return true;
+}
+
 bool ComponentInstance::getCoreItemJSValue(
     JSContext* cx, ComponentInstantiation& instantiation,
     ComponentSortIndex sortIndex, MutableHandleValue val) {
@@ -2208,9 +2575,9 @@ bool ComponentInstance::getCoreItemJSValue(
                               val);
       }
 
-      // TODO(wasm-cm): Resource builtins just trap for now.
-      return GenerateDummyLoweredFunc(
-          cx, &component_->getTypeForCoreFunc(sortIndex.index), val);
+      return getResourceBuiltinFunc(
+          cx, instantiation, sortIndex.index,
+          desc.payload().as<ComponentResourceBuiltin>(), val);
     }
     case ComponentItem::ItemKind::Alias: {
       MOZ_RELEASE_ASSERT(item.aliasKind() == ComponentAliasKind::CoreExport);
@@ -2302,6 +2669,12 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
   if (!liftCallEnteredGuestGlobal_) {
     return false;
   }
+  RootedVal one(cx, Val(uint32_t(1)));
+  mayLeaveGlobal_ =
+      WasmGlobalObject::create(cx, one, /*isMutable=*/true, nullptr);
+  if (!mayLeaveGlobal_) {
+    return false;
+  }
 
   // TODO(wasm-cm): Support guest resources.
   for (const ComponentExport& exp : component_->exports()) {
@@ -2313,7 +2686,8 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
     }
   }
 
-  if (!instantiation.loweredFuncs.resize(component_->coreFuncs().length())) {
+  if (!instantiation.loweredFuncs.resize(component_->coreFuncs().length()) ||
+      !handles_.init()) {
     ReportOutOfMemory(cx);
     return false;
   }

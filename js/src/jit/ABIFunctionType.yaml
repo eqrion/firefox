@@ -340,6 +340,9 @@
   args: [General, General]
 
 - ret: Int64
+  args: [General, General, Int32, Int32]
+
+- ret: Int64
   args: [Int32, Int32, Int32, Int32]
 
 - ret: Int64
@@ -352,6 +355,9 @@
   args: [General, Int64, Int32]
 
 # void
+
+- ret: Void
+  args: [General, General]
 
 - ret: Void
   args: [General, Int32]

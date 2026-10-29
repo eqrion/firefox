@@ -113,3 +113,161 @@ function loggingProxy(target, log, label = "") {
     }
   }
 }
+
+// Resource members.
+
+const memberComponent = new WebAssembly.Component(wasmTextToBinary(`(component
+  (import "r" (type $r (sub resource)))
+  (import "[method][get]r.p" (func $get-p (param "self" (borrow $r)) (result u32)))
+  (import "[method][set]r.p" (func $set-p (param "self" (borrow $r)) (param "value" u32)))
+  (import "[static][get]r.q" (func $get-q (result u32)))
+  (import "[static][set]r.q" (func $set-q (param "value" u32)))
+  (core func $get-p' (canon lower (func $get-p)))
+  (core func $set-p' (canon lower (func $set-p)))
+  (core func $get-q' (canon lower (func $get-q)))
+  (core func $set-q' (canon lower (func $set-q)))
+  (core func $drop-r (canon resource.drop $r))
+  (core module $m
+    (import "" "get-p" (func $get-p (param i32) (result i32)))
+    (import "" "set-p" (func $set-p (param i32 i32)))
+    (import "" "get-q" (func $get-q (result i32)))
+    (import "" "set-q" (func $set-q (param i32)))
+    (import "" "drop-r" (func $drop-r (param i32)))
+    (func (export "get-p") (param i32) (result i32) (local $result i32)
+      (local.set $result (call $get-p (local.get 0)))
+      (call $drop-r (local.get 0))
+      (local.get $result))
+    (func (export "set-p") (param i32 i32)
+      (call $set-p (local.get 0) (local.get 1))
+      (call $drop-r (local.get 0)))
+    (func (export "get-q") (result i32) (call $get-q))
+    (func (export "set-q") (param i32) (call $set-q (local.get 0))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "get-p" (func $get-p'))
+    (export "set-p" (func $set-p'))
+    (export "get-q" (func $get-q'))
+    (export "set-q" (func $set-q'))
+    (export "drop-r" (func $drop-r))))))
+  (func (export "get-p") (param "self" (borrow $r)) (result u32)
+    (canon lift (core func $i "get-p")))
+  (func (export "set-p") (param "self" (borrow $r)) (param "value" u32)
+    (canon lift (core func $i "set-p")))
+  (func (export "get-q") (result u32) (canon lift (core func $i "get-q")))
+  (func (export "set-q") (param "value" u32) (canon lift (core func $i "set-q")))
+)`));
+
+function instantiateMembers(R) {
+  return new WebAssembly.ComponentInstance(memberComponent, { R }).exports;
+}
+
+function makeR(log) {
+  return class R {
+    get p() { log.push(["get p", this]); return this._p ?? 1; }
+    set p(v) { log.push(["set p", this, v]); this._p = v; }
+    static get q() { log.push(["get q"]); return R._q ?? 2; }
+    static set q(v) { log.push(["set q", v]); R._q = v; }
+  };
+}
+
+// Method accessors get self as their receiver; static accessors are found on
+// the constructor. Nothing is invoked at instantiation.
+{
+  const log = [];
+  const R = makeR(log);
+  const { getP, setP, getQ, setQ } = instantiateMembers(R);
+  assertEq(log.length, 0);
+
+  const r = new R();
+  assertEq(getP(r), 1);
+  assertEq(log.at(-1)[1], r);
+  setP(r, 10);
+  assertEq(log.at(-1)[1], r);
+  assertEq(log.at(-1)[2], 10);
+  assertEq(getP(r), 10);
+
+  assertEq(getQ(), 2);
+  setQ(20);
+  assertEq(R._q, 20);
+  assertEq(getQ(), 20);
+}
+
+// Inherited class accessors are found.
+{
+  class Base {
+    get p() { return 11; }
+    set p(v) {}
+    static get q() { return 12; }
+    static set q(v) {}
+  }
+  class R extends Base {}
+  const { getP, getQ } = instantiateMembers(R);
+  assertEq(getP(new R()), 11);
+  assertEq(getQ(), 12);
+}
+
+// Method accessors are found with [[GetOwnProperty]] on R.prototype, and
+// static accessors on R.
+{
+  const R = makeR([]);
+  const log = [];
+  const proto = loggingProxy(R.prototype, log, "proto ");
+  // A proxy must report a class's non-writable prototype as is, so proxy a
+  // function with the same members instead.
+  function Target() {}
+  Target.prototype = R.prototype;
+  Object.defineProperty(Target, "q", Object.getOwnPropertyDescriptor(R, "q"));
+  const ctor = new Proxy(Target, {
+    get(t, key, receiver) {
+      log.push(`ctor get ${String(key)}`);
+      return key === "prototype" ? proto : Reflect.get(t, key, receiver);
+    },
+    getOwnPropertyDescriptor(t, key) {
+      log.push(`ctor getOwnPropertyDescriptor ${String(key)}`);
+      return Reflect.getOwnPropertyDescriptor(t, key);
+    },
+  });
+  instantiateMembers(ctor);
+  assertDeepEq(log, [
+    "ctor get prototype", "proto get Symbol(Symbol.dispose)",
+    "ctor get prototype", "proto getOwnPropertyDescriptor p",
+    "ctor get prototype", "proto getOwnPropertyDescriptor p",
+    "ctor getOwnPropertyDescriptor q",
+    "ctor getOwnPropertyDescriptor q",
+  ]);
+}
+
+// Self is brand checked before the accessor is called.
+{
+  const log = [];
+  const { getP, setP } = instantiateMembers(makeR(log));
+  assertErrorMessage(() => getP({}), TypeError, /not a resource of the expected type/);
+  assertErrorMessage(() => setP(null, 1), TypeError, /not a resource of the expected type/);
+  assertEq(log.length, 0);
+}
+
+// Static accessors are called with an undefined receiver.
+{
+  const receivers = [];
+  class R {
+    get p() { return 1; }
+    set p(v) {}
+    static get q() { "use strict"; receivers.push(this); return 2; }
+    static set q(v) { "use strict"; receivers.push(this); }
+  }
+  const { getQ, setQ } = instantiateMembers(R);
+  getQ();
+  setQ(1);
+  assertDeepEq(receivers, [undefined, undefined]);
+}
+
+// A member import that doesn't find an accessor of the right kind links a
+// function that traps when called.
+for (const [R, traps] of [
+  [class { p = 1; static q = 2; }, ["getP", "setP", "getQ", "setQ"]],
+  [class { get p() { return 1; } set p(v) {} static get q() { return 2; } }, ["setQ"]],
+]) {
+  for (const name of traps) {
+    const exports = instantiateMembers(R);
+    assertThrowsInstanceOf(() => exports[name](new R(), 1), WebAssembly.RuntimeError);
+  }
+}

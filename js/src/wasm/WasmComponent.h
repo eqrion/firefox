@@ -215,6 +215,9 @@ class ComponentType {
   const ComponentResourceType& asResource() const;
   const ComponentInstanceType& asInstance() const;
 
+  // See ComponentTypeDef::refersToDefinedResource.
+  bool refersToDefinedResource() const;
+
   // Whether the type is any kind of resource type (defined or `(sub resource)`)
   bool isAnyResource() const {
     return kind_ == ComponentTypeKind::Resource ||
@@ -439,6 +442,10 @@ class ComponentExternDesc {
 
   bool isValid() const { return sort_ != ComponentSort::Invalid; }
   ComponentSort sort() const { return sort_; }
+  bool refersToDefinedResource() const {
+    return sort_ != ComponentSort::CoreModule &&
+           type_.refersToDefinedResource();
+  }
   ComponentType asFunc() const {
     MOZ_RELEASE_ASSERT(sort() == ComponentSort::Func);
     return type_;
@@ -500,12 +507,17 @@ using ComponentTypeSchema =
 
 class ComponentTypeDef : public AtomicRefCounted<ComponentTypeDef> {
   ComponentTypeSchema schema_;
+  bool refersToDefinedResource_;
 
  public:
-  explicit ComponentTypeDef(ComponentTypeSchema&& schema)
-      : schema_(std::move(schema)) {}
+  explicit ComponentTypeDef(ComponentTypeSchema&& schema);
 
   const ComponentTypeSchema& schema() const { return schema_; }
+
+  // Whether the type is, or refers to, a resource type defined in a component
+  // rather than imported. This is computed from the types it is made of, which
+  // are always created first.
+  bool refersToDefinedResource() const { return refersToDefinedResource_; }
 
   // Checks two typedefs for structural equality. Note that this is NOT the same
   // as comparing two types for equality, because a) not all types even have
@@ -982,6 +994,20 @@ class ComponentExport {
 // component is built and validated. It would probably be smart to split this
 // into ComponentBuilder and Component classes so that the final version can be
 // smaller. (After all, we will have a lot of components in practice!)
+// Identifies one of the distinct resource types that a component defines or
+// imports, by its index in Component::resourceTypes().
+class ResourceTypeId {
+  uint32_t index_;
+
+ public:
+  explicit ResourceTypeId(uint32_t index) : index_(index) {}
+
+  uint32_t index() const { return index_; }
+  bool operator==(const ResourceTypeId& other) const {
+    return index_ == other.index_;
+  }
+};
+
 class Component : public JS::WasmComponent {
  public:
   using CoreModuleVector = mozilla::Vector<SharedModule, 0, SystemAllocPolicy>;
@@ -1040,6 +1066,23 @@ class Component : public JS::WasmComponent {
   // Whether the JS-API's `wasm:js/global` builtin is enabled for imports.
   bool jsGlobalBuiltin_ = false;
 
+  // See resourceTypes(). Several types can be the same resource type, as when
+  // a resource type is exported with an ascribed (sub resource) bound, so this
+  // maps each of them to its resource type.
+  ComponentTypeVector resourceTypes_;
+  mozilla::HashMap<const ComponentTypeDef*, ResourceTypeId,
+                   mozilla::DefaultHasher<const ComponentTypeDef*>,
+                   SystemAllocPolicy>
+      resourceTypeIds_;
+
+  // Adds a new resource type, or makes `alias` another name for the resource
+  // type of `type`.
+  [[nodiscard]] bool addResourceType(const ComponentType& type);
+  [[nodiscard]] bool aliasResourceType(const ComponentType& alias,
+                                       const ComponentType& type);
+  // Adds the resource types declared by an import.
+  [[nodiscard]] bool addImportedResourceTypes(const ComponentExternDesc& desc);
+
   template <typename T>
   bool addDefinedItem(
       ComponentSort sort, T&& item,
@@ -1096,9 +1139,17 @@ class Component : public JS::WasmComponent {
   ComponentType getType(uint32_t typeIndex) const;
   [[nodiscard]] bool addType(ComponentType&& type) {
     MOZ_RELEASE_ASSERT(type.isValid());
+    if (type.kind() == ComponentTypeKind::Resource && !addResourceType(type)) {
+      return false;
+    }
     return addDefinedItem(ComponentSort::Type, std::move(type), definedTypes_,
                           types_);
   }
+
+  // The distinct resource types that the component defines or imports, which
+  // are referred to by their index among them.
+  const ComponentTypeVector& resourceTypes() const { return resourceTypes_; }
+  ResourceTypeId resourceTypeId(const ComponentType& type) const;
 
   // TODO(wasm-cm): Functions for components
 
@@ -1228,6 +1279,58 @@ using MutableComponent = RefPtr<Component>;
 using SharedComponent = RefPtr<const Component>;
 
 struct ComponentCanonOptValues;
+struct ComponentImportScope;
+
+// The canonical ABI's state of a call into or out of a component instance, for
+// tracking borrowed handles. A call into the instance (a task) lends it
+// handles, which it must drop before returning. A call out of it (a subtask) is
+// lent handles from its table, which can't be dropped until it returns.
+struct ComponentCallScope {
+  // The number of handles lent to the instance by a call into it.
+  uint32_t numBorrows = 0;
+  // The handles lent by the instance to a call out of it.
+  mozilla::Vector<uint32_t, 0, SystemAllocPolicy> lentHandles;
+};
+
+// A handle to a resource in a component instance's handle table.
+struct ComponentResourceHandle {
+  // The handle's resource type, or none for a free slot of the table.
+  mozilla::Maybe<ResourceTypeId> resourceType;
+  bool own = false;
+  // The number of calls that the handle is lent to, as a borrow.
+  uint32_t numLends = 0;
+  // For a borrow, the call scope it was lent for. See
+  // ComponentInstance::callScopes_.
+  uint32_t borrowScope = 0;
+  // The representation of a resource type defined by the component.
+  int32_t rep = 0;
+  // The JS value of a resource of an imported resource type.
+  HeapPtr<JS::Value> hostValue;
+
+  bool isFree() const { return resourceType.isNothing(); }
+  void trace(JSTracer* trc);
+};
+
+// The canonical ABI's table of a component instance's resource handles. Index
+// 0 is never used.
+class ComponentHandleTable {
+  GCVector<ComponentResourceHandle, 0, SystemAllocPolicy> handles_;
+  mozilla::Vector<uint32_t, 0, SystemAllocPolicy> free_;
+
+ public:
+  static constexpr uint32_t MaxLength = (1u << 28) - 1;
+
+  [[nodiscard]] bool init() { return handles_.resize(1); }
+
+  // Adds a handle, returning its index, or 0 if the table is full.
+  [[nodiscard]] bool add(ComponentResourceHandle&& handle, uint32_t* index);
+  // Gets a handle, or null if there is none at `index`.
+  ComponentResourceHandle* get(uint32_t index);
+  // Removes the handle at `index`, which must exist.
+  void remove(uint32_t index, ComponentResourceHandle* removed);
+
+  void trace(JSTracer* trc) { handles_.trace(trc); }
+};
 
 // The index spaces of a ComponentInstance that are only needed while it is
 // being instantiated. This lives on the stack during ComponentInstance::init.
@@ -1280,6 +1383,28 @@ class ComponentInstance {
   // it's own TODO.
   HeapPtr<WasmGlobalObject*> liftCallEnteredGuestGlobal_;
 
+  // A mutable i32 global that is the canonical ABI's may_leave, which is
+  // cleared while the canonical ABI calls realloc or post-return, when the
+  // instance may not call out or use its handle table. Every adapter module
+  // imports it.
+  HeapPtr<WasmGlobalObject*> mayLeaveGlobal_;
+
+  ComponentHandleTable handles_;
+
+  // The calls into or out of this instance that are in progress, innermost
+  // last.
+  mozilla::Vector<ComponentCallScope, 0, SystemAllocPolicy> callScopes_;
+
+  using ObjectVector = GCVector<HeapPtr<JSObject*>, 0, SystemAllocPolicy>;
+  // The constructor that each imported resource type was read from. Indices
+  // correspond 1:1 with Component::resourceTypes(), and are null for resource
+  // types defined by the component.
+  ObjectVector hostResourceCtors_;
+  // The %Symbol.dispose% method of each imported resource type's prototype,
+  // called when an own handle of the resource type is dropped, or null if it
+  // has none.
+  ObjectVector hostResourceDisposers_;
+
   // Only WasmComponentInstanceObject can call the private trace function.
   friend class js::WasmComponentInstanceObject;
   void tracePrivate(JSTracer* trc);
@@ -1306,6 +1431,10 @@ class ComponentInstance {
                                     uint32_t coreFuncIndex,
                                     const ComponentLoweredFuncDesc& lowered,
                                     MutableHandleValue val);
+  [[nodiscard]] bool getResourceBuiltinFunc(
+      JSContext* cx, ComponentInstantiation& instantiation,
+      uint32_t coreFuncIndex, const ComponentResourceBuiltin& builtin,
+      MutableHandleValue val);
   [[nodiscard]] bool instantiateCoreModule(
       JSContext* cx, const CoreInstanceDescFromModule& desc,
       MutableHandleObject exportsObj) const;
@@ -1314,15 +1443,13 @@ class ComponentInstance {
       const ComponentInlineExports& inlineExports,
       MutableHandleObject exportsObj);
   // The JS-API's "read an import", of an import or an export of an imported
-  // instance, from `importObj`. A func is read as its callable, or null if it
-  // isn't callable, in which case a lowering of it traps. An instance is read
-  // as an array of what is read for each of its exports. Other sorts are read
-  // as null. Builtins are only resolved for the component's own imports, when
-  // `resolveBuiltins`.
-  [[nodiscard]] bool readImport(JSContext* cx, HandleObject importObj,
+  // instance, in `scope`. A func is read as its callable, or null if it can't
+  // be called, in which case a lowering of it traps. An instance is read as an
+  // array of what is read for each of its exports. Other sorts are read as
+  // null, and a resource type records its constructor in hostResourceCtors_.
+  [[nodiscard]] bool readImport(JSContext* cx, ComponentImportScope& scope,
                                 const ComponentName& name,
                                 const ComponentExternDesc& desc,
-                                bool resolveBuiltins,
                                 MutableHandleObject result);
   // Gets what readImport read for an imported func, or an export alias of
   // one.
@@ -1367,6 +1494,30 @@ class ComponentInstance {
   }
   bool liftCallEnteredGuest() const;
   void setLiftCallEnteredGuest(bool entered);
+
+  WasmGlobalObject* mayLeaveGlobal() const { return mayLeaveGlobal_; }
+  bool mayLeave() const;
+
+  ComponentHandleTable& handles() { return handles_; }
+
+  const Component& component() const { return *component_; }
+
+  // The constructor of an imported resource type, or null for a resource type
+  // defined by the component.
+  JSObject* hostResourceCtor(ResourceTypeId resourceType) const {
+    return hostResourceCtors_[resourceType.index()];
+  }
+  JSObject* hostResourceDisposer(ResourceTypeId resourceType) const {
+    return hostResourceDisposers_[resourceType.index()];
+  }
+
+  size_t callScopeDepth() const { return callScopes_.length(); }
+  ComponentCallScope& callScope(size_t depth) { return callScopes_[depth]; }
+  [[nodiscard]] bool pushCallScope() { return callScopes_.emplaceBack(); }
+  // Pops the innermost call scope, returning the handles it lent.
+  void popCallScope();
+  // Pops call scopes until there are `depth` left.
+  void popCallScopesTo(size_t depth);
 
   // Gets the exports object of a core instance, or null if the index is out of
   // range.
