@@ -2219,6 +2219,16 @@ static bool IsJSCallbacksBuiltin(const Component& component,
          BuiltinSpecifier(name) == "wasm:js/callbacks";
 }
 
+// Whether an import is the instance of the web preview 2 convention's
+// `wasm:js/cast`, and it is enabled.
+static bool IsJSCastBuiltin(const Component& component,
+                            const ComponentName& name,
+                            const ComponentExternDesc& desc) {
+  return component.builtins().jsCast &&
+         desc.sort() == ComponentSort::Instance &&
+         BuiltinSpecifier(name) == "wasm:js/cast";
+}
+
 // Whether reading the imports reads anything from the imports object.
 static bool NeedsImportsObject(const Component& component) {
   for (const ComponentImport& imp : component.imports()) {
@@ -2230,7 +2240,8 @@ static bool NeedsImportsObject(const Component& component) {
       continue;
     }
     if (JSGlobalBuiltinPath(component, imp.name()).isNothing() &&
-        !IsJSCallbacksBuiltin(component, imp.name(), desc)) {
+        !IsJSCallbacksBuiltin(component, imp.name(), desc) &&
+        !IsJSCastBuiltin(component, imp.name(), desc)) {
       return true;
     }
   }
@@ -2730,6 +2741,105 @@ void ComponentInstance::setCallbackImplClasses() {
   }
 }
 
+enum CastSlots {
+  CastSlot_Instance,
+  CastSlot_ResourceType,
+};
+
+// A cast from `wasm:js/cast`, which returns its argument if it passes the
+// brand check of the cast's result type, and throws otherwise.
+static bool CallCast(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSFunction& callee = args.callee().as<JSFunction>();
+  ComponentInstance& instance = callee.getExtendedSlot(CastSlot_Instance)
+                                    .toObject()
+                                    .as<WasmComponentInstanceObject>()
+                                    .instance();
+  ResourceTypeId resourceType(
+      uint32_t(callee.getExtendedSlot(CastSlot_ResourceType).toInt32()));
+  bool isResource;
+  if (!instance.isHostResource(cx, resourceType, args.get(0), &isResource)) {
+    return false;
+  }
+  if (!isResource) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_BAD_CAST);
+    return false;
+  }
+  args.rval().set(args.get(0));
+  return true;
+}
+
+mozilla::Maybe<ComponentCast> ComponentInstance::castOf(
+    const ComponentExternDesc& desc) const {
+  if (desc.sort() != ComponentSort::Func) {
+    return mozilla::Nothing();
+  }
+  const ComponentFuncType& funcType = desc.asFunc().asFunc();
+  if (funcType.paramTypes.length() != 1 ||
+      funcType.paramTypes[0].kind() != ComponentTypeKind::Borrow ||
+      !funcType.resultType) {
+    return mozilla::Nothing();
+  }
+  ComponentType resultType = *funcType.resultType;
+  if (resultType.kind() == ComponentTypeKind::Result) {
+    ComponentResultType result = resultType.asResult();
+    if (!result.type || result.errorType) {
+      return mozilla::Nothing();
+    }
+    resultType = *result.type;
+  }
+  if (resultType.kind() != ComponentTypeKind::Own) {
+    return mozilla::Nothing();
+  }
+  ComponentCast cast{
+      component_->resourceTypeId(funcType.paramTypes[0].asBorrow()),
+      component_->resourceTypeId(resultType.asOwn())};
+  if (!hostResourceCtor(cast.from) || !hostResourceCtor(cast.to)) {
+    return mozilla::Nothing();
+  }
+  return mozilla::Some(cast);
+}
+
+bool ComponentInstance::readCastImport(
+    JSContext* cx, const ComponentInstanceType& instanceType,
+    MutableHandleObject result) {
+  Rooted<ArrayObject*> exports(cx, NewDenseEmptyArray(cx));
+  if (!exports) {
+    return false;
+  }
+  for (const ComponentInstanceTypeExport& exp : instanceType.exports()) {
+    mozilla::Maybe<ComponentCast> castType = castOf(exp.desc);
+    if (!castType) {
+      mozilla::Span<const char> label = exp.name.name.utf8Bytes();
+      UniqueChars chars = DuplicateString(cx, label.data(), label.size());
+      if (chars) {
+        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                 JSMSG_WASM_COMPONENT_BAD_CAST_IMPORT,
+                                 chars.get());
+      }
+      return false;
+    }
+    Rooted<JSAtom*> jsName(cx, ComponentJSName(cx, exp.name, /*isType=*/false));
+    if (!jsName) {
+      return false;
+    }
+    JSFunction* cast = NewNativeFunction(cx, CallCast, 1, jsName,
+                                         gc::AllocKind::FUNCTION_EXTENDED);
+    if (!cast) {
+      return false;
+    }
+    cast->initExtendedSlot(CastSlot_Instance, ObjectValue(*object()));
+    cast->initExtendedSlot(CastSlot_ResourceType,
+                           Int32Value(int32_t(castType->to.index())));
+    if (!NewbornArrayPush(cx, exports, ObjectValue(*cast))) {
+      return false;
+    }
+  }
+  result.set(exports);
+  return true;
+}
+
 // Whether InstanceofOperator with `ctor` is equivalent to checking for its
 // prototype on the value's prototype chain, as long as nothing shadows
 // %Function.prototype%[%Symbol.hasInstance%]. Returns the prototype if so.
@@ -2864,6 +2974,9 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
 
   if (scope.resolveBuiltins && IsJSCallbacksBuiltin(*component_, name, desc)) {
     return readCallbacksImport(cx, desc.asInstance().asInstance(), result);
+  }
+  if (scope.resolveBuiltins && IsJSCastBuiltin(*component_, name, desc)) {
+    return readCastImport(cx, desc.asInstance().asInstance(), result);
   }
 
   // Type imports are only read if they declare a new resource type, which is

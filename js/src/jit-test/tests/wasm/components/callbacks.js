@@ -9,7 +9,8 @@ const enabled = { builtins: ["js/callbacks"] };
 // The component imports an `event-listener` callback, and passes one to
 // `add-listener` when `register` is called with its closure pointer. The call
 // method returns the closure pointer times 100 plus its argument, and the
-// impl's destructor calls `dropped` with the closure pointer.
+// impl's destructor calls `dropped` with the closure pointer. With `cast`,
+// `to-listener` casts a borrow of the imported `thing` to an event-listener.
 function callbacksComponent({
   hostCtorParam = "u64",
   guestCtorParam = "u64",
@@ -17,6 +18,7 @@ function callbacksComponent({
   extraCallbackExport = "",
   start = false,
   init = false,
+  cast = false,
   options = enabled,
 } = {}) {
   return new WebAssembly.Component(wasmTextToBinary(`(component
@@ -34,6 +36,13 @@ function callbacksComponent({
       (export "dropped" (func (param "closure-ptr" u32)))))
     (alias export $host "add-listener" (func $add-listener))
     (alias export $host "dropped" (func $dropped))
+    ${cast ? `(import "thing" (type $thing (sub resource)))
+              (import "wasm:js/cast" (instance $cast
+                (export "to-listener" (func (param "x" (borrow $thing))
+                  (result (own $event-listener))))))
+              (alias export $cast "to-listener" (func $to-listener))
+              (core func $to-listener' (canon lower (func $to-listener)))
+              (core func $drop-thing (canon resource.drop $thing))` : ""}
 
     (core func $new-listener' (canon lower (func $new-listener)))
     (core func $add-listener' (canon lower (func $add-listener)))
@@ -52,6 +61,11 @@ function callbacksComponent({
       (import "" "add-listener" (func $add-listener (param i32)))
       (import "" "drop-listener" (func $drop-listener (param i32)))
       (import "" "impl.new" (func $impl.new (param i32) (result i32)))
+      ${cast ? `(import "" "to-listener" (func $to-listener (param i32) (result i32)))
+                (import "" "drop-thing" (func $drop-thing (param i32)))
+                (func (export "to-listener") (param i32) (result i32)
+                  (call $to-listener (local.get 0))
+                  (call $drop-thing (local.get 0)))` : ""}
       (func $register (export "register") (param i64)
         (local $h i32)
         (local.set $h (call $new-listener
@@ -69,7 +83,9 @@ function callbacksComponent({
       (export "new-listener" (func $new-listener'))
       (export "add-listener" (func $add-listener'))
       (export "drop-listener" (func $drop-listener))
-      (export "impl.new" (func $impl.new))))))
+      (export "impl.new" (func $impl.new))
+      ${cast ? `(export "to-listener" (func $to-listener'))
+                (export "drop-thing" (func $drop-thing))` : ""}))))
 
     (export $impl' "event-listener" (type $impl))
     (func (export "[constructor]event-listener") (param "closure-ptr" ${guestCtorParam})
@@ -82,6 +98,9 @@ function callbacksComponent({
       (canon lift (core func $m "register")))
     (func (export "use-listener") (param "listener" (borrow $event-listener))
       (canon lift (core func $m "use-listener")))
+    ${cast ? `(func (export "to-listener") (param "x" (borrow $thing))
+                (result (own $event-listener))
+                (canon lift (core func $m "to-listener")))` : ""}
     ${init ? `(func $init (canon lift (core func $m "init")))
               (export "init" (external-id "wasm:js/init") (func $init))` : ""}
   )`), options);
@@ -91,6 +110,7 @@ function instantiate(component) {
   const listeners = [];
   const dropped = [];
   const { exports } = new WebAssembly.ComponentInstance(component, {
+    Thing: Function,
     host: {
       addListener: listener => listeners.push(listener),
       dropped: ptr => dropped.push(ptr),
@@ -156,6 +176,21 @@ function instantiate(component) {
   other.exports.register(1n);
   assertErrorMessage(() => exports.useListener(other.listeners[0]), TypeError,
                      /not a resource of the expected type/);
+}
+
+// Casts can return callbacks, which are brand checked by their callback
+// constructor.
+{
+  const { exports, listeners } = instantiate(callbacksComponent({
+    cast: true,
+    options: { builtins: ["js/callbacks", "js/cast"] },
+  }));
+  exports.register(1n);
+  const [listener] = listeners;
+  assertEq(exports.toListener(listener), listener);
+  const fake = Object.setPrototypeOf(() => {}, Object.getPrototypeOf(listener));
+  assertErrorMessage(() => exports.toListener(fake), WebAssembly.RuntimeError,
+                     /exception thrown by a component function import/);
 }
 
 // Callbacks can't be constructed before the component is instantiated, such

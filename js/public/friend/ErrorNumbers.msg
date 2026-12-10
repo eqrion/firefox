@@ -520,6 +520,8 @@ MSG_DEF(JSMSG_WASM_COMPONENT_NO_CONSTRUCTOR, 0, JSEXN_TYPEERR, "resource class h
 MSG_DEF(JSMSG_WASM_COMPONENT_NO_CALLBACK_IMPL, 1, JSEXN_TYPEERR, "callback '{0}' needs an exported resource type, [constructor] and call [method] of the same name")
 MSG_DEF(JSMSG_WASM_COMPONENT_BAD_CALLBACK_CONSTRUCTOR, 1, JSEXN_TYPEERR, "constructors of callback '{0}' must take a single u64")
 MSG_DEF(JSMSG_WASM_COMPONENT_NOT_A_CALLBACK, 1, JSEXN_TYPEERR, "'{0}' is not a callback or the constructor of one")
+MSG_DEF(JSMSG_WASM_COMPONENT_BAD_CAST_IMPORT, 1, JSEXN_TYPEERR, "'{0}' is not a cast from a borrow to an own of host resource types")
+MSG_DEF(JSMSG_WASM_COMPONENT_BAD_CAST, 0, JSEXN_TYPEERR, "value is not a resource of the cast's result type")
 MSG_DEF(JSMSG_WASM_COMPONENT_CALLBACK_TOO_EARLY, 0, JSEXN_WASMRUNTIMEERROR, "callbacks can't be constructed before the component is instantiated")
 MSG_DEF(JSMSG_WASM_COMPONENT_MAY_NOT_LEAVE, 0, JSEXN_WASMRUNTIMEERROR, "component instance cannot be left during realloc or post-return")
 MSG_DEF(JSMSG_WASM_NO_TRANSFER,        0, JSEXN_TYPEERR,     "cannot transfer WebAssembly ArrayBuffer")

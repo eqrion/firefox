@@ -190,6 +190,7 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
     RootedValue jsGlobalBuiltin(cx, StringValue(cx->names().jsGlobalBuiltin));
     RootedValue jsCallbacksBuiltin(cx,
                                    StringValue(cx->names().jsCallbacksBuiltin));
+    RootedValue jsCastBuiltin(cx, StringValue(cx->names().jsCastBuiltin));
     RootedValue nextBuiltin(cx);
     while (true) {
       bool done;
@@ -203,12 +204,14 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
       bool jsStringBuiltins;
       bool isJSGlobalBuiltin;
       bool isJSCallbacksBuiltin;
+      bool isJSCastBuiltin;
       if (!JS::LooselyEqual(cx, nextBuiltin, jsStringModule,
                             &jsStringBuiltins) ||
           !JS::LooselyEqual(cx, nextBuiltin, jsGlobalBuiltin,
                             &isJSGlobalBuiltin) ||
           !JS::LooselyEqual(cx, nextBuiltin, jsCallbacksBuiltin,
-                            &isJSCallbacksBuiltin)) {
+                            &isJSCallbacksBuiltin) ||
+          !JS::LooselyEqual(cx, nextBuiltin, jsCastBuiltin, &isJSCastBuiltin)) {
         return false;
       }
 
@@ -219,6 +222,10 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
       }
       if (isJSCallbacksBuiltin) {
         this->componentBuiltins.jsCallbacks = true;
+        continue;
+      }
+      if (isJSCastBuiltin) {
+        this->componentBuiltins.jsCast = true;
         continue;
       }
 

@@ -1379,6 +1379,13 @@ struct ComponentHostResourceType {
   void trace(JSTracer* trc);
 };
 
+// A cast from `wasm:js/cast`, which takes a borrow of the host resource type
+// `from` and returns an own of the host resource type `to`.
+struct ComponentCast {
+  ResourceTypeId from;
+  ResourceTypeId to;
+};
+
 // A handle to a resource in a component instance's handle table.
 struct ComponentResourceHandle {
   // The handle's resource type, or none for a free slot of the table.
@@ -1540,6 +1547,15 @@ class ComponentInstance {
   [[nodiscard]] bool readCallbacksImport(
       JSContext* cx, const ComponentInstanceType& instanceType,
       MutableHandleObject result);
+  // Reads the web preview 2 convention's `wasm:js/cast` instance, whose
+  // functions are casts from a borrow to an own of host resource types.
+  [[nodiscard]] bool readCastImport(JSContext* cx,
+                                    const ComponentInstanceType& instanceType,
+                                    MutableHandleObject result);
+  // The cast that `wasm:js/cast` provides for `desc`, if it is a func taking
+  // a borrow of a host resource type and returning an own of one, or a result
+  // of one with no error type.
+  mozilla::Maybe<ComponentCast> castOf(const ComponentExternDesc& desc) const;
   // Records `ctor` as the constructor of an imported resource type, and picks
   // how its brand check is done.
   [[nodiscard]] bool setHostResourceCtor(JSContext* cx,

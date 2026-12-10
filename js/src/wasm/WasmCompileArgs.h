@@ -103,6 +103,8 @@ struct ComponentBuiltins {
   bool jsGlobal = false;
   // The web preview 2 convention of `wasm:js/callbacks`.
   bool jsCallbacks = false;
+  // The web preview 2 convention of `wasm:js/cast`.
+  bool jsCast = false;
 };
 
 // Describes per-compilation settings that are controlled by an options bag
