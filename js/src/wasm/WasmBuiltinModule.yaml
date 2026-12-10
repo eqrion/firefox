@@ -1070,6 +1070,23 @@
   fail_mode: FailOnInstanceFlag
   uses_memory: false
 
+- op: ComponentResourceCast
+  symbolic_address:
+    name: ComponentResourceCast
+    type: Args_Int32_GeneralGeneralInt32Int32Int32Int32
+    needs_thunk: true
+  entry: ComponentResourceCast
+  export: componentResourceCast
+  params:
+    - 'externref'
+    - 'i32'
+    - 'i32'
+    - 'i32'
+    - 'i32'
+  result: 'i32'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
 - op: ComponentResourceDrop
   symbolic_address:
     name: ComponentResourceDrop

@@ -1547,15 +1547,18 @@ class ComponentInstance {
   [[nodiscard]] bool readCallbacksImport(
       JSContext* cx, const ComponentInstanceType& instanceType,
       MutableHandleObject result);
-  // Reads the web preview 2 convention's `wasm:js/cast` instance, whose
-  // functions are casts from a borrow to an own of host resource types.
-  [[nodiscard]] bool readCastImport(JSContext* cx,
-                                    const ComponentInstanceType& instanceType,
-                                    MutableHandleObject result);
-  // The cast that `wasm:js/cast` provides for `desc`, if it is a func taking
-  // a borrow of a host resource type and returning an own of one, or a result
-  // of one with no error type.
-  mozilla::Maybe<ComponentCast> castOf(const ComponentExternDesc& desc) const;
+  // Checks that each export of the web preview 2 convention's `wasm:js/cast`
+  // instance is a cast. Nothing is read for it, since lowering a cast doesn't
+  // call into JS.
+  [[nodiscard]] bool checkCastImport(
+      JSContext* cx, const ComponentInstanceType& instanceType) const;
+  // The cast that `wasm:js/cast` provides for a func of `funcType`, if it
+  // takes a borrow of a host resource type and returns an own of one, or a
+  // result of one with no error type.
+  mozilla::Maybe<ComponentCast> castOf(const ComponentFuncType& funcType) const;
+  // The cast of `func`, of `funcType`, if it is a func of `wasm:js/cast`.
+  mozilla::Maybe<ComponentCast> importedCast(
+      ComponentItem func, const ComponentFuncType& funcType) const;
   // Records `ctor` as the constructor of an imported resource type, and picks
   // how its brand check is done.
   [[nodiscard]] bool setHostResourceCtor(JSContext* cx,

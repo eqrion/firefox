@@ -18,6 +18,7 @@
 #  include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #  include "util/Unicode.h"
 #  include "vm/BigIntType.h"
+#  include "vm/ErrorObject.h"
 #  include "vm/Interpreter.h"
 #  include "vm/Iteration.h"
 #  include "vm/SharedMem.h"
@@ -960,6 +961,46 @@ int32_t wasm::ComponentResourceRep(Instance* instance, void* selfRef,
   return int32_t(h->rep);
 }
 
+int32_t wasm::ComponentResourceCast(Instance* instance, void* selfRef,
+                                    int32_t handle, int32_t from, int32_t to,
+                                    int32_t fallible) {
+  MOZ_ASSERT(SASigComponentResourceCast.failureMode ==
+             FailureMode::FailOnNegI32);
+  JSContext* cx = instance->cx();
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  ComponentResourceHandle* h = GetResourceHandle(
+      cx, componentInstance, handle, ResourceTypeId(uint32_t(from)));
+  if (!h) {
+    return -1;
+  }
+  RootedValue value(cx, h->hostValue);
+  ResourceTypeId toType{uint32_t(to)};
+
+  // An exception thrown by the brand check fails the cast.
+  bool isResource;
+  if (!componentInstance.isHostResource(cx, toType, value, &isResource)) {
+    if (!cx->isExceptionPending() || IsPendingTrap(cx)) {
+      return -1;
+    }
+    cx->clearPendingException();
+    isResource = false;
+  }
+  if (!isResource) {
+    if (fallible) {
+      return 0;
+    }
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_BAD_CAST);
+    return -1;
+  }
+
+  ComponentResourceHandle cast;
+  cast.resourceType.emplace(toType);
+  cast.own = true;
+  cast.hostValue = value;
+  uint32_t index = AddResourceHandle(cx, componentInstance, std::move(cast));
+  return index ? int32_t(index) : -1;
+}
+
 int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
                                     int32_t handle, int32_t resourceType) {
   MOZ_ASSERT(SASigComponentResourceDrop.failureMode ==
@@ -1227,6 +1268,15 @@ int32_t wasm::ComponentCheckBorrowsDropped(Instance* instance, void* selfRef) {
 //////////////////////////////////////////////////////////////////////////////
 //
 // Traps and exceptions.
+
+bool wasm::IsPendingTrap(JSContext* cx) {
+  RootedValue exn(cx);
+  if (!cx->isExceptionPending() || !cx->getPendingException(&exn)) {
+    return false;
+  }
+  return exn.isObject() && exn.toObject().is<ErrorObject>() &&
+         exn.toObject().as<ErrorObject>().fromWasmTrap();
+}
 
 int32_t wasm::ComponentTrap(Instance* instance, int32_t reason) {
   MOZ_ASSERT(SASigComponentTrap.failureMode == FailureMode::FailOnNegI32);

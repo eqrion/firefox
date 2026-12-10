@@ -12,7 +12,6 @@
 #  include "ds/TypedIndex.h"
 #  include "js/CallAndConstruct.h"
 #  include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
-#  include "vm/ErrorObject.h"
 #  include "vm/JSFunction.h"
 #  include "wasm/WasmBinary.h"
 #  include "wasm/WasmBuiltinModule.h"
@@ -3042,15 +3041,6 @@ enum LiftedFunctionSlots {
   LiftedFunctionSlot_Params,
 };
 
-static bool IsPendingTrap(JSContext* cx) {
-  RootedValue exn(cx);
-  if (!cx->isExceptionPending() || !cx->getPendingException(&exn)) {
-    return false;
-  }
-  return exn.isObject() && exn.toObject().is<ErrorObject>() &&
-         exn.toObject().as<ErrorObject>().fromWasmTrap();
-}
-
 // The JS-API's "invoke a component function".
 //
 // TODO(wasm-cm): The logic here could be folded into the generated lift
@@ -3296,6 +3286,95 @@ bool wasm::CreateResourceBuiltinFunction(
     return false;
   }
 
+  return true;
+}
+
+namespace {
+
+// Builds the adapter for a cast of `wasm:js/cast`.
+class MOZ_STACK_CLASS CastBuilder : public AdapterBuilder {
+ public:
+  explicit CastBuilder(JSContext* cx) : AdapterBuilder(cx) {}
+
+  void emitCast(const ComponentFuncType& funcType, const ComponentCast& cast);
+};
+
+}  // namespace
+
+void CastBuilder::emitCast(const ComponentFuncType& funcType,
+                           const ComponentCast& cast) {
+  Local handle(0);
+  bool fallible = funcType.resultType->kind() == ComponentTypeKind::Result;
+  emitCheckMayLeave();
+  auto emitCall = [&]() {
+    selfGet();
+    localGet(handle);
+    i32Const(int32_t(cast.from.index()));
+    i32Const(int32_t(cast.to.index()));
+    i32Const(fallible);
+    callBuiltin(Id::ComponentResourceCast);
+  };
+  if (!fallible) {
+    emitCall();
+    return;
+  }
+
+  const ComponentType& resultType = *funcType.resultType;
+  Local retPtr(1);
+  ValueLoc loc = ValueLoc::memory(retPtr, 0);
+  Local castHandle = addLocal(ValType::I32);
+  emitCheckPointer(resultType, retPtr);
+  emitCall();
+  localSet(castHandle);
+  localGet(castHandle);
+  op(Op::I32Eqz);
+  emitSetScalar(GetDiscriminantMemoryOps(resultType), loc);
+  localGet(castHandle);
+  block(Op::If);
+  localGet(castHandle);
+  emitSetI32(GetPayloadLoc(resultType, loc), 0);
+  end();
+}
+
+// Generates the core function for a cast, which takes a borrow handle and,
+// for a fallible cast, a pointer to its result:
+//
+//   (func (param $handle i32) (result i32)
+//     ;; emitCheckMayLeave()
+//     (call $ComponentResourceCast (global.get $self) $handle
+//                                  (i32.const from) (i32.const to) (i32.const 0)))
+//
+//   (func (param $handle i32) (param $retptr i32)
+//     ;; emitCheckMayLeave()
+//     (call $ComponentCheckRange $retptr (i32.const 1) (i32.const size)
+//                                (i32.const align))
+//     (local.set $cast
+//       (call $ComponentResourceCast (global.get $self) $handle
+//                                    (i32.const from) (i32.const to)
+//                                    (i32.const 1)))
+//     ;; store the discriminant (i32.eqz $cast) to $retptr
+//     (if $cast
+//       ;; store $cast to the payload of $retptr
+//     ))
+bool wasm::CreateCastFunction(JSContext* cx,
+                              Handle<WasmComponentInstanceObject*> instanceObj,
+                              const ComponentFuncType& funcType,
+                              const ComponentLoweredFuncDesc& loweredFunc,
+                              const ComponentCast& cast,
+                              const ComponentCanonOptValues& opts,
+                              MutableHandleFunction result) {
+  CastBuilder b(cx);
+  if (!b.init(instanceObj) || (opts.memory && !b.importMemory(opts.memory)) ||
+      !b.defineAdapterFuncWithType(
+          *loweredFunc.coreFlattenedFuncType.coreFuncTypeDef)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  b.emitCast(funcType, cast);
+  if (!b.finish(result)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
   return true;
 }
 

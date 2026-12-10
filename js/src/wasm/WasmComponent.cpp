@@ -2741,41 +2741,8 @@ void ComponentInstance::setCallbackImplClasses() {
   }
 }
 
-enum CastSlots {
-  CastSlot_Instance,
-  CastSlot_ResourceType,
-};
-
-// A cast from `wasm:js/cast`, which returns its argument if it passes the
-// brand check of the cast's result type, and throws otherwise.
-static bool CallCast(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  JSFunction& callee = args.callee().as<JSFunction>();
-  ComponentInstance& instance = callee.getExtendedSlot(CastSlot_Instance)
-                                    .toObject()
-                                    .as<WasmComponentInstanceObject>()
-                                    .instance();
-  ResourceTypeId resourceType(
-      uint32_t(callee.getExtendedSlot(CastSlot_ResourceType).toInt32()));
-  bool isResource;
-  if (!instance.isHostResource(cx, resourceType, args.get(0), &isResource)) {
-    return false;
-  }
-  if (!isResource) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_WASM_COMPONENT_BAD_CAST);
-    return false;
-  }
-  args.rval().set(args.get(0));
-  return true;
-}
-
 mozilla::Maybe<ComponentCast> ComponentInstance::castOf(
-    const ComponentExternDesc& desc) const {
-  if (desc.sort() != ComponentSort::Func) {
-    return mozilla::Nothing();
-  }
-  const ComponentFuncType& funcType = desc.asFunc().asFunc();
+    const ComponentFuncType& funcType) const {
   if (funcType.paramTypes.length() != 1 ||
       funcType.paramTypes[0].kind() != ComponentTypeKind::Borrow ||
       !funcType.resultType) {
@@ -2801,16 +2768,11 @@ mozilla::Maybe<ComponentCast> ComponentInstance::castOf(
   return mozilla::Some(cast);
 }
 
-bool ComponentInstance::readCastImport(
-    JSContext* cx, const ComponentInstanceType& instanceType,
-    MutableHandleObject result) {
-  Rooted<ArrayObject*> exports(cx, NewDenseEmptyArray(cx));
-  if (!exports) {
-    return false;
-  }
+bool ComponentInstance::checkCastImport(
+    JSContext* cx, const ComponentInstanceType& instanceType) const {
   for (const ComponentInstanceTypeExport& exp : instanceType.exports()) {
-    mozilla::Maybe<ComponentCast> castType = castOf(exp.desc);
-    if (!castType) {
+    if (exp.desc.sort() != ComponentSort::Func ||
+        !castOf(exp.desc.asFunc().asFunc())) {
       mozilla::Span<const char> label = exp.name.name.utf8Bytes();
       UniqueChars chars = DuplicateString(cx, label.data(), label.size());
       if (chars) {
@@ -2820,24 +2782,26 @@ bool ComponentInstance::readCastImport(
       }
       return false;
     }
-    Rooted<JSAtom*> jsName(cx, ComponentJSName(cx, exp.name, /*isType=*/false));
-    if (!jsName) {
-      return false;
-    }
-    JSFunction* cast = NewNativeFunction(cx, CallCast, 1, jsName,
-                                         gc::AllocKind::FUNCTION_EXTENDED);
-    if (!cast) {
-      return false;
-    }
-    cast->initExtendedSlot(CastSlot_Instance, ObjectValue(*object()));
-    cast->initExtendedSlot(CastSlot_ResourceType,
-                           Int32Value(int32_t(castType->to.index())));
-    if (!NewbornArrayPush(cx, exports, ObjectValue(*cast))) {
-      return false;
-    }
   }
-  result.set(exports);
   return true;
+}
+
+mozilla::Maybe<ComponentCast> ComponentInstance::importedCast(
+    ComponentItem func, const ComponentFuncType& funcType) const {
+  if (func.kind() != ComponentItem::ItemKind::Alias) {
+    return mozilla::Nothing();
+  }
+  ComponentItem instance = component_->instances()[func.aliasInstanceIndex()];
+  if (instance.kind() != ComponentItem::ItemKind::Import) {
+    return mozilla::Nothing();
+  }
+  const ComponentImport& imp = component_->imports()[instance.itemIndex()];
+  if (!IsJSCastBuiltin(*component_, imp.name(), imp.externDesc())) {
+    return mozilla::Nothing();
+  }
+  mozilla::Maybe<ComponentCast> cast = castOf(funcType);
+  MOZ_ASSERT(cast, "checked by checkCastImport");
+  return cast;
 }
 
 // Whether InstanceofOperator with `ctor` is equivalent to checking for its
@@ -2976,7 +2940,7 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
     return readCallbacksImport(cx, desc.asInstance().asInstance(), result);
   }
   if (scope.resolveBuiltins && IsJSCastBuiltin(*component_, name, desc)) {
-    return readCastImport(cx, desc.asInstance().asInstance(), result);
+    return checkCastImport(cx, desc.asInstance().asInstance());
   }
 
   // Type imports are only read if they declare a new resource type, which is
@@ -3297,23 +3261,29 @@ bool ComponentInstance::getLoweredFunc(JSContext* cx,
     return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
   }
 
-  // The JS-API links a function that traps for an import that isn't callable.
+  // A cast is lowered without its import, and the JS-API links a function
+  // that traps for an import that isn't callable.
+  const ComponentFuncType& funcType =
+      component_->getTypeForFunc(lowered.funcIndex).asFunc();
+  mozilla::Maybe<ComponentCast> cast = importedCast(func, funcType);
   RootedObject hostCallable(cx);
-  if (!getImportedFunc(cx, instantiation, func, &hostCallable)) {
-    return false;
-  }
-  if (!hostCallable) {
-    return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
+  if (!cast) {
+    if (!getImportedFunc(cx, instantiation, func, &hostCallable)) {
+      return false;
+    }
+    if (!hostCallable) {
+      return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
+    }
   }
 
   Rooted<WasmComponentInstanceObject*> instanceObj(cx, object());
   ComponentCanonOptValues opts(cx);
   RootedFunction result(cx);
   if (!getCanonOptValues(cx, instantiation, lowered.canonOpts, &opts) ||
-      !CreateLoweredFunction(
-          cx, instanceObj,
-          component_->getTypeForFunc(lowered.funcIndex).asFunc(), lowered,
-          hostCallable, opts, &result)) {
+      !(cast ? CreateCastFunction(cx, instanceObj, funcType, lowered, *cast,
+                                  opts, &result)
+             : CreateLoweredFunction(cx, instanceObj, funcType, lowered,
+                                     hostCallable, opts, &result))) {
     return false;
   }
   loweredFuncs[coreFuncIndex].set(result);

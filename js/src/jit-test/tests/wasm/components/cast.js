@@ -8,7 +8,9 @@ const enabled = { builtins: ["js/cast"] };
 
 // Each export takes a borrow and returns what the cast of the same name
 // returns. A fallible cast's result is returned as is, so an err throws a
-// ComponentError.
+// ComponentError. `payload` returns the payload word of its result in memory.
+// `try-to-derived-bad-ptr` passes an out of bounds result pointer, and
+// `to-derived-wrong-type` passes a borrow of the wrong resource type.
 function castComponent({ importName = `"wasm:js/cast"`, options = enabled } = {}) {
   return new WebAssembly.Component(wasmTextToBinary(`(component
     (import "base" (type $base (sub resource)))
@@ -31,6 +33,7 @@ function castComponent({ importName = `"wasm:js/cast"`, options = enabled } = {}
     (core func $drop-base (canon resource.drop $base))
     (core func $drop-derived (canon resource.drop $derived))
     (core module $M
+      (import "" "mem" (memory 1))
       (import "" "to-derived" (func $to-derived (param i32) (result i32)))
       (import "" "try-to-derived" (func $try-to-derived (param i32 i32)))
       (import "" "to-base" (func $to-base (param i32) (result i32)))
@@ -45,8 +48,14 @@ function castComponent({ importName = `"wasm:js/cast"`, options = enabled } = {}
         (i32.const 8))
       (func (export "to-base") (param i32) (result i32)
         (call $to-base (local.get 0))
-        (call $drop-derived (local.get 0))))
+        (call $drop-derived (local.get 0)))
+      (func (export "payload") (result i32) (i32.load (i32.const 12)))
+      (func (export "try-to-derived-bad-ptr") (param i32)
+        (call $try-to-derived (local.get 0) (i32.const 65536)))
+      (func (export "to-derived-wrong-type") (param i32) (result i32)
+        (call $to-derived (local.get 0))))
     (core instance $m (instantiate $M (with "" (instance
+      (export "mem" (memory $mem "mem"))
       (export "to-derived" (func $to-derived'))
       (export "try-to-derived" (func $try-to-derived'))
       (export "to-base" (func $to-base'))
@@ -60,6 +69,12 @@ function castComponent({ importName = `"wasm:js/cast"`, options = enabled } = {}
       (canon lift (core func $m "try-to-derived") (memory (core memory $mem "mem"))))
     (func (export "to-base") (param "x" (borrow $derived)) (result (own $base))
       (canon lift (core func $m "to-base")))
+    (func (export "payload") (result u32) (canon lift (core func $m "payload")))
+    (func (export "try-to-derived-bad-ptr") (param "x" (borrow $base))
+      (canon lift (core func $m "try-to-derived-bad-ptr")))
+    (func (export "to-derived-wrong-type") (param "x" (borrow $derived))
+      (result (own $derived))
+      (canon lift (core func $m "to-derived-wrong-type")))
   )`), options);
 }
 
@@ -84,13 +99,17 @@ function instantiate(component = castComponent()) {
 {
   const { toDerived, toBase } = instantiate();
   assertErrorMessage(() => toDerived(new Base()), WebAssembly.RuntimeError,
-                     /exception thrown by a component function import/);
+                     /not of the cast's result type/);
   assertErrorMessage(() => toBase(new Derived()), WebAssembly.RuntimeError, /locked down/);
 }
 
-// A bad fallible cast returns an err without a payload, and doesn't trap.
+// A bad fallible cast returns an err without a payload, which leaves the
+// payload in memory alone, and doesn't trap.
 {
-  const { tryToDerived, toBase } = instantiate();
+  const { tryToDerived, toBase, payload } = instantiate();
+  tryToDerived(new Derived());
+  const before = payload();
+  assertEq(before > 0, true);
   for (let i = 0; i < 2; i++) {
     try {
       tryToDerived(new Base());
@@ -100,6 +119,7 @@ function instantiate(component = castComponent()) {
       assertEq(e.data, undefined);
     }
   }
+  assertEq(payload(), before);
   const d = new Derived();
   assertEq(toBase(d), d);
 }
@@ -113,6 +133,29 @@ function instantiate(component = castComponent()) {
   Object.defineProperty(Derived, Symbol.hasInstance, { value: () => true, configurable: true });
   assertThrowsInstanceOf(() => tryToDerived(new Base()), WebAssembly.ComponentError);
   delete Derived[Symbol.hasInstance];
+}
+
+// An exception thrown by the brand check fails the cast.
+{
+  class Throwing {
+    static [Symbol.hasInstance]() { throw new Error("hasInstance"); }
+  }
+  const imports = { Base, Derived: Throwing };
+  const { tryToDerived, toDerived } =
+    new WebAssembly.ComponentInstance(castComponent(), imports).exports;
+  assertThrowsInstanceOf(() => tryToDerived(new Base()), WebAssembly.ComponentError);
+  assertErrorMessage(() => toDerived(new Base()), WebAssembly.RuntimeError,
+                     /not of the cast's result type/);
+}
+
+// The result pointer and the borrow are checked.
+{
+  const { tryToDerivedBadPtr } = instantiate();
+  assertErrorMessage(() => tryToDerivedBadPtr(new Derived()), WebAssembly.RuntimeError,
+                     /out of bounds/);
+  const { toDerivedWrongType } = instantiate();
+  assertErrorMessage(() => toDerivedWrongType(new Derived()), WebAssembly.RuntimeError,
+                     /wrong type/);
 }
 
 // An external-id naming the builtin resolves to it.

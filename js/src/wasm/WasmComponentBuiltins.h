@@ -198,6 +198,12 @@ int32_t ComponentResourceRep(Instance* instance, void* selfRef, int32_t handle,
                              int32_t resourceType);
 int64_t ComponentResourceDrop(Instance* instance, void* selfRef, int32_t handle,
                               int32_t resourceType);
+// A cast from `wasm:js/cast`, which takes a borrow `handle` of the host resource
+// type `from`. If its value passes the brand check of the host resource type
+// `to`, adds an own handle of `to` with the value and returns it. Otherwise
+// returns 0 if `fallible`, and traps if not.
+int32_t ComponentResourceCast(Instance* instance, void* selfRef, int32_t handle,
+                              int32_t from, int32_t to, int32_t fallible);
 
 // ToComponentValue for an own or borrow of `resourceType`, returning its handle
 // in the instance's table, or for a borrow of a resource type defined by the
@@ -244,6 +250,9 @@ enum class AdapterTrap : int32_t {
   BadDiscriminant,
   MayNotLeave,
 };
+
+// Whether the pending exception, if any, is a trap.
+bool IsPendingTrap(JSContext* cx);
 
 // Traps for the given AdapterTrap reason. Always fails.
 int32_t ComponentTrap(Instance* instance, int32_t reason);

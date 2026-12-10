@@ -190,7 +190,7 @@ function instantiate(component) {
   assertEq(exports.toListener(listener), listener);
   const fake = Object.setPrototypeOf(() => {}, Object.getPrototypeOf(listener));
   assertErrorMessage(() => exports.toListener(fake), WebAssembly.RuntimeError,
-                     /exception thrown by a component function import/);
+                     /not of the cast's result type/);
 }
 
 // Callbacks can't be constructed before the component is instantiated, such
