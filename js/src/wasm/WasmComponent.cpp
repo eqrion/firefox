@@ -3065,6 +3065,25 @@ bool ComponentInstance::instantiateInlineExports(
   return PreventExtensions(cx, exportsObj);
 }
 
+// Call the `wasm:js/init` function export, if any.
+[[nodiscard]] static bool RunInitExport(JSContext* cx,
+                                        HandleObject exportsObj) {
+  JSAtom* atom = Atomize(cx, "wasm:js/init", strlen("wasm:js/init"));
+  if (!atom) {
+    return false;
+  }
+  RootedId id(cx, AtomToId(atom));
+  RootedValue init(cx);
+  if (!GetProperty(cx, exportsObj, exportsObj, id, &init)) {
+    return false;
+  }
+  if (init.isUndefined()) {
+    return true;
+  }
+  RootedValue rval(cx);
+  return Call(cx, init, UndefinedHandleValue, &rval);
+}
+
 bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
                              MutableHandleObject exportsObj) {
   ComponentInstantiation instantiation(cx);
@@ -3134,7 +3153,10 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
     }
   }
 
-  return createExportsObject(cx, instantiation, exportsObj);
+  if (!createExportsObject(cx, instantiation, exportsObj)) {
+    return false;
+  }
+  return RunInitExport(cx, exportsObj);
 }
 
 bool ComponentInstance::createLiftedFunction(
