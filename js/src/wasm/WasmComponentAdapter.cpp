@@ -2853,9 +2853,9 @@ bool LiftLowerBuilder::emitToJSValueVariant(const ComponentType& type,
 //   block $found
 //     ;; for each case i with an own or borrow of resource type R
 //     (local.set $disc (i32.const i))
-//     (br_if $found (call $ComponentJSValueIsHostResource (global.get $self)
-//                                                         $jsValue
-//                                                         (i32.const R)))
+//     (br_if $found (call $ComponentJSValueIsResource (global.get $self)
+//                                                     $jsValue
+//                                                     (i32.const R)))
 //     ;; emitCaseSwitch on (call $ComponentJSValueDistinguishableKind $jsValue)
 //     ;; for each kind, with the case i that has it
 //     (local.set $disc (i32.const i))
@@ -2872,8 +2872,9 @@ bool LiftLowerBuilder::emitToJSValueVariant(const ComponentType& type,
 //   ;; case i, with a payload of type T
 //   ;; ToComponentValue(T, $jsValue) to the payload's location, except that an
 //   ;; own or borrow, which is already brand checked, is:
-//   (call $ComponentHostResourceToHandle (global.get $self) $jsValue
-//                                        (i32.const R) (i32.const borrow))
+//   (call $ComponentBrandCheckedResourceToHandle (global.get $self) $jsValue
+//                                                (i32.const R)
+//                                                (i32.const borrow))
 //   ;; coerced to the joined flat types and zeroing the rest when flattened
 //   ;; default: the discriminant is always a case
 //   unreachable
@@ -2897,7 +2898,7 @@ bool LiftLowerBuilder::emitToComponentValueUnion(const ComponentType& type,
     selfGet();
     localGet(jsValue);
     i32Const(int32_t(ResourceTypeOf(component_, *cases[i].type).index()));
-    callBuiltin(Id::ComponentJSValueIsHostResource);
+    callBuiltin(Id::ComponentJSValueIsResource);
     brIf(0);
   }
   auto emitKind = [&]() {
@@ -2940,7 +2941,7 @@ bool LiftLowerBuilder::emitToComponentValueUnion(const ComponentType& type,
       localGet(jsValue);
       i32Const(int32_t(ResourceTypeOf(component_, caseType).index()));
       i32Const(caseType.kind() == ComponentTypeKind::Borrow);
-      callBuiltin(Id::ComponentHostResourceToHandle);
+      callBuiltin(Id::ComponentBrandCheckedResourceToHandle);
       emitSetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), dest);
       return true;
     };
@@ -3036,7 +3037,9 @@ bool LiftLowerBuilder::emitPayloadToJSValue(const ComponentType& caseType,
 enum LiftedFunctionSlots {
   LiftedFunctionSlot_Adapter,
   LiftedFunctionSlot_Instance,
-  LiftedFunctionSlot_NumParams,
+  // The number of parameters, shifted left by one, and whether the function
+  // takes its first parameter as its receiver, in the low bit.
+  LiftedFunctionSlot_Params,
 };
 
 static bool IsPendingTrap(JSContext* cx) {
@@ -3070,8 +3073,9 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   JSFunction& callee = args.callee().as<JSFunction>();
 
-  uint32_t numParams =
-      callee.getExtendedSlot(LiftedFunctionSlot_NumParams).toInt32();
+  uint32_t params = callee.getExtendedSlot(LiftedFunctionSlot_Params).toInt32();
+  uint32_t numParams = params >> 1;
+  bool takesSelf = params & 1;
 
   ComponentInstance& instance =
       callee.getExtendedSlot(LiftedFunctionSlot_Instance)
@@ -3088,8 +3092,11 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
   if (!adapterArgs.init(cx, numParams)) {
     return false;
   }
-  for (uint32_t i = 0; i < numParams; i++) {
-    adapterArgs[i].set(args.get(i));
+  if (takesSelf) {
+    adapterArgs[0].set(args.thisv());
+  }
+  for (uint32_t i = takesSelf; i < numParams; i++) {
+    adapterArgs[i].set(args.get(i - takesSelf));
   }
 
   // If the call fails after control flow enters the component, the instance
@@ -3128,7 +3135,7 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
 bool wasm::CreateLiftedFunction(
     JSContext* cx, Handle<WasmComponentInstanceObject*> instanceObj,
     const ComponentLiftedFuncDesc& liftedFunc, HandleFunction callee,
-    const ComponentCanonOptValues& opts, Handle<JSAtom*> name,
+    const ComponentCanonOptValues& opts, Handle<JSAtom*> name, bool takesSelf,
     MutableHandleFunction result) {
   const ComponentFuncType& funcType = liftedFunc.funcTypeDef().asFunc();
   ValTypeVector params, results;
@@ -3156,7 +3163,8 @@ bool wasm::CreateLiftedFunction(
   // Wrap the adapter function in a JSNative `LiftedFunction`. See the function
   // for details on why we can't just use the adapter function yet.
   uint32_t numParams = funcType.paramTypes.length();
-  result.set(NewNativeFunction(cx, LiftedFunction, numParams, name,
+  MOZ_ASSERT_IF(takesSelf, numParams > 0);
+  result.set(NewNativeFunction(cx, LiftedFunction, numParams - takesSelf, name,
                                gc::AllocKind::FUNCTION_EXTENDED));
   if (!result) {
     return false;
@@ -3164,8 +3172,8 @@ bool wasm::CreateLiftedFunction(
   result->initExtendedSlot(LiftedFunctionSlot_Adapter, ObjectValue(*adapter));
   result->initExtendedSlot(LiftedFunctionSlot_Instance,
                            ObjectValue(*instanceObj));
-  result->initExtendedSlot(LiftedFunctionSlot_NumParams,
-                           Int32Value(int32_t(numParams)));
+  result->initExtendedSlot(LiftedFunctionSlot_Params,
+                           Int32Value(int32_t(numParams << 1 | takesSelf)));
   return true;
 }
 

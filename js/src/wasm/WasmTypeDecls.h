@@ -38,6 +38,7 @@ class WasmTableObject;
 class WasmGlobalObject;
 class WasmTagObject;
 class WasmExceptionObject;
+class WasmComponentResourceObject;
 
 using WasmInstanceObjectVector = GCVector<WasmInstanceObject*>;
 using WasmMemoryObjectVector =

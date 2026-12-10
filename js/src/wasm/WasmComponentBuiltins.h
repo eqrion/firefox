@@ -202,20 +202,21 @@ int64_t ComponentResourceDrop(Instance* instance, void* selfRef, int32_t handle,
                               int32_t resourceType);
 
 // ToComponentValue for an own or borrow of `resourceType`, returning its handle
-// in the instance's table. Throws unless the value is a resource of the type,
-// and traps if the table is full.
+// in the instance's table, or for a borrow of a resource type defined by the
+// component, its rep. Throws unless the value is a resource of the type, and
+// traps if the table is full.
 int32_t ComponentJSValueToResource(Instance* instance, void* selfRef,
                                    void* valueRef, int32_t resourceType,
                                    int32_t borrow);
-// Whether a value is a resource of `resourceType`, which is false for a
-// resource type defined by the component.
-int32_t ComponentJSValueIsHostResource(Instance* instance, void* selfRef,
-                                       void* valueRef, int32_t resourceType);
-// ComponentJSValueToResource for a value that is known to be a resource of the
-// imported `resourceType`.
-int32_t ComponentHostResourceToHandle(Instance* instance, void* selfRef,
-                                      void* valueRef, int32_t resourceType,
-                                      int32_t borrow);
+// Whether a value is a resource of `resourceType`.
+int32_t ComponentJSValueIsResource(Instance* instance, void* selfRef,
+                                   void* valueRef, int32_t resourceType);
+// ComponentJSValueToResource for a value that is known to be a resource of
+// `resourceType`.
+int32_t ComponentBrandCheckedResourceToHandle(Instance* instance, void* selfRef,
+                                              void* valueRef,
+                                              int32_t resourceType,
+                                              int32_t borrow);
 // ToJSValue for an own or borrow of `resourceType`, from its handle in the
 // instance's table. An own is removed from the table, and a borrow is lent to
 // the current call. Traps for a bad handle.

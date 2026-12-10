@@ -114,24 +114,28 @@ assertExportsObject(instantiate(`(component
 }
 
 // NEW-SPEC
-// Exported resource types are a LinkError, checked after reading the imports
-// and before instantiating any core instance.
+// Exported imported resource types are a LinkError, checked after reading the
+// imports and before instantiating any core instance.
 {
   const exportsType = `(component
-    (type $r (resource (rep i32)))
-    (export "r" (type $r))
+    (import "r" (type $r (sub resource)))
+    (export "r2" (type $r))
   )`;
-  assertThrowsInstanceOf(() => instantiate(exportsType), WebAssembly.LinkError);
+  assertErrorMessage(() => instantiate(exportsType, { R: class {} }),
+                     WebAssembly.LinkError,
+                     /exporting imported resource types is not supported yet/);
 
   const beforeStart = `(component
     (import "f" (func))
+    (import "r" (type $r (sub resource)))
     (core module $M (func $start unreachable) (start $start))
     (core instance (instantiate $M))
-    (type $r (resource (rep i32)))
-    (export "r" (type $r))
+    (export "r2" (type $r))
   )`;
-  assertThrowsInstanceOf(() => instantiate(beforeStart, { f() {} }), WebAssembly.LinkError);
+  assertThrowsInstanceOf(() => instantiate(beforeStart, { f() {}, R: class {} }),
+                         WebAssembly.LinkError);
 
   const importError = new Error("import read");
-  assertThrowsValue(() => instantiate(beforeStart, { get f() { throw importError; } }), importError);
+  assertThrowsValue(() => instantiate(beforeStart, { get f() { throw importError; }, R: class {} }),
+                    importError);
 }

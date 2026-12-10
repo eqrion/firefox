@@ -15,6 +15,7 @@
 
 #  include <algorithm>
 
+#  include "builtin/FinalizationRegistryObject.h"
 #  include "js/CallAndConstruct.h"
 #  include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #  include "js/Printf.h"                // JS_smprintf
@@ -2022,6 +2023,23 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   handles_.trace(trc);
   hostResourceCtors_.trace(trc);
   hostResourceDisposers_.trace(trc);
+  guestResourceClasses_.trace(trc);
+  for (ComponentCallScope& scope : callScopes_) {
+    scope.trace(trc);
+  }
+}
+
+void ComponentGuestResourceClass::trace(JSTracer* trc) {
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &classObj,
+                                          "guest resource class");
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &prototype,
+                                          "guest resource prototype");
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &constructorFunc,
+                                          "guest resource constructor");
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &dtor,
+                                          "guest resource destructor");
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &registry,
+                                          "guest resource registry");
 }
 
 bool ComponentInstance::liftCallEnteredGuest() const {
@@ -2042,6 +2060,11 @@ void ComponentInstance::popCallScope() {
     ComponentResourceHandle* handle = handles_.get(index);
     MOZ_ASSERT(handle && handle->numLends > 0);
     handle->numLends--;
+  }
+  for (JSObject* obj : callScopes_.back().lentObjects) {
+    auto& resource = obj->as<WasmComponentResourceObject>();
+    MOZ_ASSERT(resource.lendCount() > 0);
+    resource.setLendCount(resource.lendCount() - 1);
   }
   callScopes_.popBack();
 }
@@ -2278,6 +2301,184 @@ static JSObject* WrapCallable(JSContext* cx, JSNative native,
   return wrapper;
 }
 
+enum GuestResourceClassSlots {
+  GuestResourceClassSlot_Instance,
+  GuestResourceClassSlot_ResourceType,
+};
+
+static ComponentInstance& GuestResourceClassInstance(
+    const JSFunction& resourceClass) {
+  return resourceClass.getExtendedSlot(GuestResourceClassSlot_Instance)
+      .toObject()
+      .as<WasmComponentInstanceObject>()
+      .instance();
+}
+
+static ResourceTypeId GuestResourceClassType(const JSFunction& resourceClass) {
+  return ResourceTypeId(uint32_t(
+      resourceClass.getExtendedSlot(GuestResourceClassSlot_ResourceType)
+          .toInt32()));
+}
+
+// The [[Construct]] of a guest resource class, which calls its [constructor]
+// export. Its [[Call]] throws.
+static bool GuestResourceClassConstruct(JSContext* cx, unsigned argc,
+                                        Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.isConstructing()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_CANT_CALL_CLASS_CONSTRUCTOR);
+    return false;
+  }
+  RootedFunction resourceClass(cx, &args.callee().as<JSFunction>());
+  const ComponentGuestResourceClass& guestClass =
+      GuestResourceClassInstance(*resourceClass)
+          .guestResourceClass(GuestResourceClassType(*resourceClass));
+  RootedValue ctor(cx, ObjectOrNullValue(guestClass.constructorFunc));
+  if (ctor.isNull()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_NO_CONSTRUCTOR);
+    return false;
+  }
+
+  // A subclass's objects get its prototype.
+  RootedObject newTarget(cx, &args.newTarget().toObject());
+  RootedObject proto(cx);
+  if (newTarget != resourceClass) {
+    RootedValue protoValue(cx);
+    if (!GetProperty(cx, newTarget, newTarget, cx->names().prototype,
+                     &protoValue)) {
+      return false;
+    }
+    if (protoValue.isObject()) {
+      proto = &protoValue.toObject();
+    }
+  }
+
+  InvokeArgs ctorArgs(cx);
+  if (!ctorArgs.init(cx, args.length())) {
+    return false;
+  }
+  for (size_t i = 0; i < args.length(); i++) {
+    ctorArgs[i].set(args[i]);
+  }
+  if (!Call(cx, ctor, UndefinedHandleValue, ctorArgs, args.rval())) {
+    return false;
+  }
+  RootedObject resource(cx, &args.rval().toObject());
+  MOZ_ASSERT(resource->is<WasmComponentResourceObject>());
+  return !proto || SetPrototype(cx, resource, proto);
+}
+
+static bool IsGuestResourceClass(const JSObject& obj) {
+  return obj.is<JSFunction>() &&
+         obj.as<JSFunction>().maybeNative() == GuestResourceClassConstruct;
+}
+
+// The %Symbol.dispose% method of a guest resource class's prototype, the
+// JS-API's "dispose a guest resource object".
+static bool GuestResourceDispose(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.thisv().isObject() ||
+      !args.thisv().toObject().is<WasmComponentResourceObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_BAD_RESOURCE);
+    return false;
+  }
+  Rooted<WasmComponentResourceObject*> resource(
+      cx, &args.thisv().toObject().as<WasmComponentResourceObject>());
+  args.rval().setUndefined();
+  if (!resource->hasRep()) {
+    return true;
+  }
+  if (resource->lendCount() != 0) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_RESOURCE_LENT);
+    return false;
+  }
+  JSFunction& resourceClass = resource->resourceClass();
+  ComponentInstance& instance = GuestResourceClassInstance(resourceClass);
+  ResourceTypeId resourceType = GuestResourceClassType(resourceClass);
+  int32_t rep = resource->rep();
+  instance.detachGuestResource(resourceType, resource);
+  return instance.dropGuestResource(cx, resourceType, rep);
+}
+
+// The cleanup callback of a guest resource class's FinalizationRegistry, the
+// JS-API's "finalize a guest resource object", given the rep.
+static bool GuestResourceCleanup(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSFunction& resourceClass = args.callee()
+                                  .as<JSFunction>()
+                                  .getExtendedSlot(0)
+                                  .toObject()
+                                  .as<JSFunction>();
+  ComponentInstance& instance = GuestResourceClassInstance(resourceClass);
+  args.rval().setUndefined();
+  if (instance.trapped()) {
+    return true;
+  }
+  return instance.dropGuestResource(cx, GuestResourceClassType(resourceClass),
+                                    args.get(0).toInt32());
+}
+
+WasmComponentResourceObject* ComponentInstance::createGuestResource(
+    JSContext* cx, ResourceTypeId resourceType, int32_t rep,
+    HandleObject proto) {
+  const ComponentGuestResourceClass& guestClass =
+      guestResourceClasses_[resourceType.index()];
+  RootedObject classObj(cx, guestClass.classObj);
+  RootedObject resourceProto(cx, proto ? proto.get() : guestClass.prototype);
+  Rooted<FinalizationRegistryObject*> registry(
+      cx, &guestClass.registry->as<FinalizationRegistryObject>());
+  Rooted<WasmComponentResourceObject*> resource(
+      cx,
+      WasmComponentResourceObject::create(cx, classObj, resourceProto, rep));
+  if (!resource) {
+    return nullptr;
+  }
+  RootedValue target(cx, ObjectValue(*resource));
+  RootedValue heldValue(cx, Int32Value(rep));
+  if (!FinalizationRegistryObject::registerTarget(cx, registry, target,
+                                                  heldValue, target)) {
+    return nullptr;
+  }
+  return resource;
+}
+
+void ComponentInstance::detachGuestResource(
+    ResourceTypeId resourceType,
+    Handle<WasmComponentResourceObject*> resource) {
+  MOZ_ASSERT(resource->hasRep() && resource->lendCount() == 0);
+  resource->clearRep();
+  Rooted<FinalizationRegistryObject*> registry(
+      cx_, &guestResourceClasses_[resourceType.index()]
+                .registry->as<FinalizationRegistryObject>());
+  RootedValue token(cx_, ObjectValue(*resource));
+  FinalizationRegistryObject::unregisterTarget(registry, token);
+}
+
+bool ComponentInstance::dropGuestResource(JSContext* cx,
+                                          ResourceTypeId resourceType,
+                                          int32_t rep) {
+  if (trapped_) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_TRAPPED);
+    return false;
+  }
+  RootedValue dtor(
+      cx, ObjectOrNullValue(guestResourceClasses_[resourceType.index()].dtor));
+  if (dtor.isNull()) {
+    return true;
+  }
+  RootedValue arg(cx, Int32Value(rep));
+  RootedValue rval(cx);
+  if (!Call(cx, dtor, UndefinedHandleValue, arg, &rval)) {
+    trapped_ = true;
+    return false;
+  }
+  return true;
+}
+
 bool ComponentInstance::readImports(JSContext* cx,
                                     ComponentInstantiation& instantiation,
                                     HandleObject importObj) {
@@ -2291,7 +2492,8 @@ bool ComponentInstance::readImports(JSContext* cx,
   size_t numResourceTypes = component_->resourceTypes().length();
   if (!importValues.resize(component_->imports().length()) ||
       !hostResourceCtors_.resize(numResourceTypes) ||
-      !hostResourceDisposers_.resize(numResourceTypes)) {
+      !hostResourceDisposers_.resize(numResourceTypes) ||
+      !guestResourceClasses_.resize(numResourceTypes)) {
     ReportOutOfMemory(cx);
     return false;
   }
@@ -2399,6 +2601,11 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
       return ReportBadImportType(cx, jsName, "constructor");
     }
     RootedObject ctor(cx, &value.toObject());
+    if (IsGuestResourceClass(*ctor)) {
+      JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                                JSMSG_WASM_COMPONENT_RESOURCE_CLASS_IMPORT);
+      return false;
+    }
     hostResourceCtors_[resourceType->index()] = ctor;
 
     // The disposer is captured now, and called when a resource is dropped.
@@ -2854,10 +3061,14 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
     return false;
   }
 
-  // TODO(wasm-cm): Support guest resources.
   for (const ComponentExport& exp : component_->exports()) {
-    if (exp.externDesc().sort() == ComponentSort::Type &&
-        exp.externDesc().asType().isAnyResource()) {
+    if (exp.externDesc().sort() != ComponentSort::Type ||
+        !exp.externDesc().asType().isAnyResource()) {
+      continue;
+    }
+    ResourceTypeId id = component_->resourceTypeId(exp.externDesc().asType());
+    if (component_->resourceTypes()[id.index()].kind() !=
+        ComponentTypeKind::Resource) {
       JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                                 JSMSG_WASM_COMPONENT_RESOURCE_EXPORT);
       return false;
@@ -2903,7 +3114,7 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
 
 bool ComponentInstance::createLiftedFunction(
     JSContext* cx, ComponentInstantiation& instantiation, uint32_t funcIndex,
-    Handle<JSAtom*> name, MutableHandleFunction result) {
+    Handle<JSAtom*> name, bool takesSelf, MutableHandleFunction result) {
   const ComponentLiftedFuncDesc* lifted = component_->getLiftedFunc(funcIndex);
   if (!lifted) {
     JS_ReportErrorASCII(cx,
@@ -2923,13 +3134,232 @@ bool ComponentInstance::createLiftedFunction(
   ComponentCanonOptValues opts(cx);
   return getCanonOptValues(cx, instantiation, lifted->canonOpts(), &opts) &&
          CreateLiftedFunction(cx, instanceObj, *lifted, calleeFunc, opts, name,
-                              result);
+                              takesSelf, result);
+}
+
+// The JS-API's "create a guest resource class", without its members, for the
+// resource type `resourceType`.
+static JSFunction* CreateGuestResourceClass(
+    JSContext* cx, Handle<WasmComponentInstanceObject*> instanceObj,
+    ResourceTypeId resourceType, Handle<JSAtom*> name, uint32_t arity,
+    MutableHandleObject proto) {
+  RootedFunction resourceClass(
+      cx, NewNativeConstructor(cx, GuestResourceClassConstruct, arity, name,
+                               gc::AllocKind::FUNCTION_EXTENDED));
+  if (!resourceClass) {
+    return nullptr;
+  }
+  resourceClass->initExtendedSlot(GuestResourceClassSlot_Instance,
+                                  ObjectValue(*instanceObj));
+  resourceClass->initExtendedSlot(GuestResourceClassSlot_ResourceType,
+                                  Int32Value(int32_t(resourceType.index())));
+
+  proto.set(NewPlainObject(cx));
+  if (!proto) {
+    return nullptr;
+  }
+  Rooted<JSAtom*> disposeName(
+      cx, Atomize(cx, "[Symbol.dispose]", strlen("[Symbol.dispose]")));
+  if (!disposeName) {
+    return nullptr;
+  }
+  RootedFunction dispose(
+      cx, NewNativeFunction(cx, GuestResourceDispose, 0, disposeName));
+  if (!dispose) {
+    return nullptr;
+  }
+
+  RootedValue protoValue(cx, ObjectValue(*proto));
+  RootedValue classValue(cx, ObjectValue(*resourceClass));
+  RootedValue disposeValue(cx, ObjectValue(*dispose));
+  RootedValue nameValue(cx, StringValue(name));
+  RootedId disposeId(cx, PropertyKey::Symbol(cx->wellKnownSymbols().dispose));
+  RootedId toStringTagId(
+      cx, PropertyKey::Symbol(cx->wellKnownSymbols().toStringTag));
+  if (!DefineDataProperty(cx, proto, disposeId, disposeValue, 0) ||
+      !DefineDataProperty(cx, proto, toStringTagId, nameValue,
+                          JSPROP_READONLY) ||
+      !DefineDataProperty(cx, proto, cx->names().constructor, classValue, 0) ||
+      !DefineDataProperty(cx, resourceClass, cx->names().prototype, protoValue,
+                          JSPROP_PERMANENT | JSPROP_READONLY)) {
+    return nullptr;
+  }
+  return resourceClass;
+}
+
+// Whether `name` is in the JS-API's `reserved class members`.
+static bool IsReservedClassMember(JSAtom* name) {
+  for (const char* reserved : {"__proto__", "constructor", "prototype",
+                               "arguments", "caller", "name", "length"}) {
+    if (StringEqualsAscii(name, reserved)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The number of parameters of the [constructor] export of the resource type
+// named `label`, or 0 if there is none.
+static uint32_t GuestResourceConstructorArity(const Component& component,
+                                              mozilla::Span<const char> label) {
+  for (const ComponentExport& exp : component.exports()) {
+    if (exp.name().annotations.contains(ComponentNameAnnotation::Constructor) &&
+        exp.name().resourceName() == label) {
+      return exp.externDesc().asFunc().asFunc().paramTypes.length();
+    }
+  }
+  return 0;
+}
+
+bool ComponentInstance::createGuestResourceClasses(
+    JSContext* cx, ComponentInstantiation& instantiation) {
+  using Annot = ComponentNameAnnotation;
+  Rooted<WasmComponentInstanceObject*> instanceObj(cx, object());
+
+  // The resource types exported so far, by name.
+  mozilla::Vector<std::pair<mozilla::Span<const char>, ResourceTypeId>, 4,
+                  SystemAllocPolicy>
+      resourceTypes;
+  auto resourceTypeNamed = [&](mozilla::Span<const char> label) {
+    for (const auto& [name, resourceType] : resourceTypes) {
+      if (name == label) {
+        return resourceType;
+      }
+    }
+    MOZ_CRASH("validation requires a preceding resource type export");
+  };
+
+  for (const ComponentExport& exp : component_->exports()) {
+    ComponentNameAnnotations annots = exp.name().annotations;
+    if (exp.externDesc().sort() == ComponentSort::Type) {
+      ComponentType type = exp.externDesc().asType();
+      if (!type.isAnyResource()) {
+        continue;
+      }
+      ResourceTypeId resourceType = component_->resourceTypeId(type);
+      if (!resourceTypes.emplaceBack(exp.name().name.utf8Bytes(),
+                                     resourceType)) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+      ComponentGuestResourceClass& guestClass =
+          guestResourceClasses_[resourceType.index()];
+      if (guestClass.classObj) {
+        continue;
+      }
+
+      Rooted<JSAtom*> name(cx,
+                           ComponentJSName(cx, exp.name(), /*isType=*/true));
+      if (!name) {
+        return false;
+      }
+      RootedObject proto(cx);
+      RootedFunction resourceClass(
+          cx, CreateGuestResourceClass(
+                  cx, instanceObj, resourceType, name,
+                  GuestResourceConstructorArity(*component_,
+                                                exp.name().name.utf8Bytes()),
+                  &proto));
+      if (!resourceClass) {
+        return false;
+      }
+
+      mozilla::Maybe<uint32_t> dtorIndex =
+          component_->resourceTypes()[resourceType.index()]
+              .asResource()
+              .dtorIndex();
+      RootedValue dtor(cx);
+      if (dtorIndex &&
+          !getCoreItemJSValue(
+              cx, instantiation,
+              ComponentSortIndex(ComponentSort::CoreFunction, *dtorIndex),
+              &dtor)) {
+        return false;
+      }
+
+      RootedFunction cleanup(
+          cx, NewNativeFunction(cx, GuestResourceCleanup, 1, nullptr,
+                                gc::AllocKind::FUNCTION_EXTENDED));
+      if (!cleanup) {
+        return false;
+      }
+      cleanup->initExtendedSlot(0, ObjectValue(*resourceClass));
+      RootedValue registryCtor(
+          cx, ObjectOrNullValue(GlobalObject::getOrCreateConstructor(
+                  cx, JSProto_FinalizationRegistry)));
+      if (registryCtor.isNull()) {
+        return false;
+      }
+      ConstructArgs registryArgs(cx);
+      if (!registryArgs.init(cx, 1)) {
+        return false;
+      }
+      registryArgs[0].setObject(*cleanup);
+      RootedObject registry(cx);
+      if (!Construct(cx, registryCtor, registryArgs, registryCtor, &registry)) {
+        return false;
+      }
+
+      guestClass.classObj = resourceClass;
+      guestClass.prototype = proto;
+      guestClass.dtor = dtor.isObject() ? &dtor.toObject() : nullptr;
+      guestClass.registry = registry;
+      continue;
+    }
+
+    bool isMethod = annots.contains(Annot::Method);
+    if (!annots.contains(Annot::Constructor) && !isMethod &&
+        !annots.contains(Annot::Static)) {
+      continue;
+    }
+    if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
+      JS_ReportErrorASCII(cx,
+                          "resource accessor exports are not supported yet");
+      return false;
+    }
+
+    ResourceTypeId resourceType = resourceTypeNamed(exp.name().resourceName());
+    ComponentGuestResourceClass& guestClass =
+        guestResourceClasses_[resourceType.index()];
+    Rooted<JSAtom*> name(cx, ComponentJSName(cx, exp.name(), /*isType=*/false));
+    if (!name) {
+      return false;
+    }
+    if (!annots.contains(Annot::Constructor) && IsReservedClassMember(name)) {
+      // TODO(wasm-cm): The JS-API exports these on the exports object, once it
+      // gives them a JS name there.
+      JS_ReportErrorASCII(
+          cx, "resource members with reserved names are not supported yet");
+      return false;
+    }
+    RootedFunction func(cx);
+    if (!createLiftedFunction(cx, instantiation, exp.item().index, name,
+                              isMethod, &func)) {
+      return false;
+    }
+    if (annots.contains(Annot::Constructor)) {
+      guestClass.constructorFunc = func;
+      continue;
+    }
+    RootedObject target(
+        cx, isMethod ? guestClass.prototype.get() : guestClass.classObj.get());
+    RootedValue funcValue(cx, ObjectValue(*func));
+    RootedId nameId(cx, AtomToId(name));
+    if (!DefineDataProperty(cx, target, nameId, funcValue, 0)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool ComponentInstance::createExportsObject(
     JSContext* cx, ComponentInstantiation& instantiation,
     MutableHandleObject exportsObj) {
   using Annot = ComponentNameAnnotation;
+
+  if (!createGuestResourceClasses(cx, instantiation)) {
+    return false;
+  }
 
   exportsObj.set(NewPlainObjectWithProto(cx, nullptr));
   if (!exportsObj) {
@@ -2940,7 +3370,6 @@ bool ComponentInstance::createExportsObject(
     ComponentNameAnnotations annots = exp.name().annotations;
     if (annots.contains(Annot::Constructor) || annots.contains(Annot::Method) ||
         annots.contains(Annot::Static)) {
-      // TODO(wasm-cm): These belong on guest resource classes.
       continue;
     }
     if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
@@ -2971,13 +3400,18 @@ bool ComponentInstance::createExportsObject(
         }
         value.setObject(*moduleObj);
       } break;
-      case ComponentSort::Type:
-        MOZ_ASSERT(!exp.externDesc().asType().isAnyResource());
-        continue;
+      case ComponentSort::Type: {
+        ComponentType type = exp.externDesc().asType();
+        if (!type.isAnyResource()) {
+          continue;
+        }
+        value.setObject(
+            *guestResourceClass(component_->resourceTypeId(type)).classObj);
+      } break;
       case ComponentSort::Func: {
         RootedFunction func(cx);
         if (!createLiftedFunction(cx, instantiation, exp.item().index, key,
-                                  &func)) {
+                                  /*takesSelf=*/false, &func)) {
           return false;
         }
         value.setObject(*func);

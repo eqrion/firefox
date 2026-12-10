@@ -1329,6 +1329,29 @@ struct ComponentCallScope {
   uint32_t numBorrows = 0;
   // The handles lent by the instance to a call out of it.
   mozilla::Vector<uint32_t, 0, SystemAllocPolicy> lentHandles;
+  // The guest resource objects lent to a call into the instance, the JS-API's
+  // [[Lenders]].
+  GCVector<HeapPtr<JSObject*>, 0, SystemAllocPolicy> lentObjects;
+
+  void trace(JSTracer* trc) { lentObjects.trace(trc); }
+};
+
+// The JS-API's guest resource class of a resource type that the component
+// defines and exports, and what is needed to construct and drop its resources.
+struct ComponentGuestResourceClass {
+  // The class, or null for a resource type that has none.
+  HeapPtr<JSObject*> classObj;
+  HeapPtr<JSObject*> prototype;
+  // The JS function of the [constructor] export, the JS-API's
+  // [[ConstructorFunc]], or null.
+  HeapPtr<JSObject*> constructorFunc;
+  // The core function of the resource type's destructor, or null.
+  HeapPtr<JSObject*> dtor;
+  // The FinalizationRegistry that drops the resource of a guest resource
+  // object that becomes unreachable while it owns one.
+  HeapPtr<JSObject*> registry;
+
+  void trace(JSTracer* trc);
 };
 
 // A handle to a resource in a component instance's handle table.
@@ -1443,6 +1466,9 @@ class ComponentInstance {
   // called when an own handle of the resource type is dropped, or null if it
   // has none.
   ObjectVector hostResourceDisposers_;
+  // Indices correspond 1:1 with Component::resourceTypes().
+  GCVector<ComponentGuestResourceClass, 0, SystemAllocPolicy>
+      guestResourceClasses_;
 
   // Only WasmComponentInstanceObject can call the private trace function.
   friend class js::WasmComponentInstanceObject;
@@ -1497,12 +1523,16 @@ class ComponentInstance {
                                      ComponentItem func,
                                      MutableHandleObject result) const;
 
-  // Create a lifted function for a component func defined in this component.
+  // Create a lifted function for a component func defined in this component,
+  // which takes its first parameter as its receiver if `takesSelf`.
   [[nodiscard]] bool createLiftedFunction(JSContext* cx,
                                           ComponentInstantiation& instantiation,
                                           uint32_t funcIndex,
-                                          Handle<JSAtom*> name,
+                                          Handle<JSAtom*> name, bool takesSelf,
                                           MutableHandleFunction result);
+  // The JS-API's "create guest resource classes".
+  [[nodiscard]] bool createGuestResourceClasses(
+      JSContext* cx, ComponentInstantiation& instantiation);
   // Create the exports object for this component.
   [[nodiscard]] bool createExportsObject(JSContext* cx,
                                          ComponentInstantiation& instantiation,
@@ -1549,6 +1579,26 @@ class ComponentInstance {
   JSObject* hostResourceDisposer(ResourceTypeId resourceType) const {
     return hostResourceDisposers_[resourceType.index()];
   }
+
+  const ComponentGuestResourceClass& guestResourceClass(
+      ResourceTypeId resourceType) const {
+    return guestResourceClasses_[resourceType.index()];
+  }
+
+  // Creates a guest resource object owning `rep`, with `proto` or else the
+  // class's prototype, that is dropped once it is unreachable.
+  WasmComponentResourceObject* createGuestResource(JSContext* cx,
+                                                   ResourceTypeId resourceType,
+                                                   int32_t rep,
+                                                   HandleObject proto);
+  // The JS-API's "detach a guest resource object".
+  void detachGuestResource(ResourceTypeId resourceType,
+                           Handle<WasmComponentResourceObject*> resource);
+  // The JS-API's "drop a guest resource", which calls the resource type's
+  // destructor, if any.
+  [[nodiscard]] bool dropGuestResource(JSContext* cx,
+                                       ResourceTypeId resourceType,
+                                       int32_t rep);
 
   size_t callScopeDepth() const { return callScopes_.length(); }
   ComponentCallScope& callScope(size_t depth) { return callScopes_[depth]; }

@@ -615,6 +615,40 @@ class WasmComponentInstanceObject : public NativeObject {
 
   wasm::ComponentInstance& instance() const;
 };
+
+// The JS-API's guest resource object: the JS value of an owned resource of a
+// resource type that a component exports as a guest resource class.
+class WasmComponentResourceObject : public NativeObject {
+  JS_DEFINE_TYPED_SLOT(0, CLASS_SLOT, Object);
+  JS_DEFINE_TYPED_SLOT(1, REP_SLOT, Int32, Undefined);
+  JS_DEFINE_TYPED_SLOT(2, LEND_COUNT_SLOT, Int32);
+
+ public:
+  static const unsigned RESERVED_SLOTS = 3;
+  static const JSClass class_;
+
+  static WasmComponentResourceObject* create(JSContext* cx,
+                                             HandleObject resourceClass,
+                                             HandleObject proto, int32_t rep);
+
+  // The JS-API's [[ResourceClass]].
+  JSFunction& resourceClass() const {
+    return getReservedSlotTyped(CLASS_SLOT).toObject().as<JSFunction>();
+  }
+
+  // The JS-API's [[Rep]], which is empty once the object is detached from it.
+  bool hasRep() const { return getReservedSlotTyped(REP_SLOT).isInt32(); }
+  int32_t rep() const { return getReservedSlotTyped(REP_SLOT).toInt32(); }
+  void clearRep() { setReservedSlotTyped(REP_SLOT, UndefinedValue()); }
+
+  // The JS-API's [[LendCount]].
+  uint32_t lendCount() const {
+    return uint32_t(getReservedSlotTyped(LEND_COUNT_SLOT).toInt32());
+  }
+  void setLendCount(uint32_t count) {
+    setReservedSlotTyped(LEND_COUNT_SLOT, Int32Value(int32_t(count)));
+  }
+};
 #endif  // ENABLE_WASM_COMPONENTS
 
 #ifdef NIGHTLY_BUILD

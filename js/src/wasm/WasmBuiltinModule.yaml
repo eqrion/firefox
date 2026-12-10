@@ -1098,16 +1098,16 @@
     - 'i32'
     - 'i32'
   result: 'i32'
-  fail_mode: FailOnNegI32
+  fail_mode: FailOnInstanceFlag
   uses_memory: false
 
-- op: ComponentJSValueIsHostResource
+- op: ComponentJSValueIsResource
   symbolic_address:
-    name: ComponentJSValueIsHostResource
+    name: ComponentJSValueIsResource
     type: Args_Int32_GeneralGeneralGeneralInt32
     needs_thunk: true
-  entry: ComponentJSValueIsHostResource
-  export: componentJSValueIsHostResource
+  entry: ComponentJSValueIsResource
+  export: componentJSValueIsResource
   params:
     - 'externref'
     - 'externref'
@@ -1116,20 +1116,20 @@
   fail_mode: FailOnNegI32
   uses_memory: false
 
-- op: ComponentHostResourceToHandle
+- op: ComponentBrandCheckedResourceToHandle
   symbolic_address:
-    name: ComponentHostResourceToHandle
+    name: ComponentBrandCheckedResourceToHandle
     type: Args_Int32_GeneralGeneralGeneralInt32Int32
     needs_thunk: true
-  entry: ComponentHostResourceToHandle
-  export: componentHostResourceToHandle
+  entry: ComponentBrandCheckedResourceToHandle
+  export: componentBrandCheckedResourceToHandle
   params:
     - 'externref'
     - 'externref'
     - 'i32'
     - 'i32'
   result: 'i32'
-  fail_mode: FailOnNegI32
+  fail_mode: FailOnInstanceFlag
   uses_memory: false
 
 - op: ComponentResourceToJSValue

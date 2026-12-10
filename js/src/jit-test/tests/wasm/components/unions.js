@@ -370,3 +370,31 @@ function valueEcho(type, flat, echo, types = []) {
     () => new WebAssembly.ComponentInstance(component, { A: throwing, B }).exports.disc(new B()),
     MyError);
 }
+
+// Resources of a resource type defined by the component are matched by being
+// guest resource objects of its class.
+{
+  const component = compile(`(component
+    (type $r (resource (rep i32)))
+    (core func $r.new (canon resource.new $r))
+    (core module $m
+      (import "" "r.new" (func $r.new (param i32) (result i32)))
+      (func (export "new") (param i32) (result i32) (call $r.new (local.get 0)))
+      (func (export "disc") (param i32 i32) (result i32) (local.get 0)))
+    (core instance $i (instantiate $m (with "" (instance
+      (export "r.new" (func $r.new))))))
+    (export $r' "r" (type $r))
+    (func (export "[constructor]r") (param "rep" s32) (result (own $r'))
+      (canon lift (core func $i "new")))
+    (type $u-def (union (case "r" (own $r')) (case "n" u32)))
+    (export $u "u" (type $u-def))
+    (func (export "disc") (param "x" $u) (result u32) (canon lift (core func $i "disc")))
+  )`);
+  const { R, disc } = new WebAssembly.ComponentInstance(component, {}).exports;
+  const r = new R(1);
+  assertEq(disc(r), 0);
+  assertEq(disc(1), 1);
+  assertErrorMessage(() => disc(r), TypeError, /dropped or passed/);
+  assertErrorMessage(() => disc(Object.create(R.prototype)), TypeError,
+                     /value does not match a case of the union/);
+}
