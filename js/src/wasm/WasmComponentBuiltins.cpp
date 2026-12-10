@@ -998,9 +998,8 @@ int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
 static bool IsResource(JSContext* cx, const ComponentInstance& instance,
                        ResourceTypeId resourceType, HandleValue value,
                        bool* result) {
-  RootedObject ctor(cx, instance.hostResourceCtor(resourceType));
-  if (ctor) {
-    return InstanceofOperator(cx, ctor, value, result);
+  if (instance.hostResourceCtor(resourceType)) {
+    return instance.isHostResource(cx, resourceType, value, result);
   }
   JSObject* resourceClass = instance.guestResourceClass(resourceType).classObj;
   *result =

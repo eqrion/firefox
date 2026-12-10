@@ -1354,6 +1354,31 @@ struct ComponentGuestResourceClass {
   void trace(JSTracer* trc);
 };
 
+// A resource type imported by a component, the JS-API's host resource type.
+struct ComponentHostResourceType {
+  // How the JS-API's brand check of the resource type is done.
+  enum class Brand : uint8_t {
+    // InstanceofOperator with `ctor`.
+    Instanceof,
+    // Whether `proto` is on the value's prototype chain, which is what
+    // InstanceofOperator does for a function with the default
+    // %Symbol.hasInstance% and a non-writable, non-configurable `prototype`.
+    Prototype,
+    // Whether the value is a callback constructed by the callback constructor
+    // `ctor`.
+    Callback,
+  };
+
+  // The constructor that the resource type was read from, or null for a
+  // resource type defined by the component.
+  HeapPtr<JSObject*> ctor;
+  // The prototype of Brand::Prototype, and null otherwise.
+  HeapPtr<JSObject*> proto;
+  Brand brand = Brand::Instanceof;
+
+  void trace(JSTracer* trc);
+};
+
 // A handle to a resource in a component instance's handle table.
 struct ComponentResourceHandle {
   // The handle's resource type, or none for a free slot of the table.
@@ -1457,11 +1482,8 @@ class ComponentInstance {
   // last.
   mozilla::Vector<ComponentCallScope, 0, SystemAllocPolicy> callScopes_;
 
-  using ObjectVector = GCVector<HeapPtr<JSObject*>, 0, SystemAllocPolicy>;
-  // The constructor that each imported resource type was read from. Indices
-  // correspond 1:1 with Component::resourceTypes(), and are null for resource
-  // types defined by the component.
-  ObjectVector hostResourceCtors_;
+  // Indices correspond 1:1 with Component::resourceTypes().
+  GCVector<ComponentHostResourceType, 0, SystemAllocPolicy> hostResourceTypes_;
   // Indices correspond 1:1 with Component::resourceTypes().
   GCVector<ComponentGuestResourceClass, 0, SystemAllocPolicy>
       guestResourceClasses_;
@@ -1507,7 +1529,7 @@ class ComponentInstance {
   // instance, in `scope`. A func is read as its callable, or null if it can't
   // be called, in which case a lowering of it traps. An instance is read as an
   // array of what is read for each of its exports. Other sorts are read as
-  // null, and a resource type records its constructor in hostResourceCtors_.
+  // null, and a resource type records its constructor in hostResourceTypes_.
   [[nodiscard]] bool readImport(JSContext* cx, ComponentImportScope& scope,
                                 const ComponentName& name,
                                 const ComponentExternDesc& desc,
@@ -1518,6 +1540,11 @@ class ComponentInstance {
   [[nodiscard]] bool readCallbacksImport(
       JSContext* cx, const ComponentInstanceType& instanceType,
       MutableHandleObject result);
+  // Records `ctor` as the constructor of an imported resource type, and picks
+  // how its brand check is done.
+  [[nodiscard]] bool setHostResourceCtor(JSContext* cx,
+                                         ResourceTypeId resourceType,
+                                         HandleObject ctor);
   // Sets the guest resource class that each callback constructor constructs,
   // once the exports object is created.
   void setCallbackImplClasses();
@@ -1579,8 +1606,11 @@ class ComponentInstance {
   // The constructor of an imported resource type, or null for a resource type
   // defined by the component.
   JSObject* hostResourceCtor(ResourceTypeId resourceType) const {
-    return hostResourceCtors_[resourceType.index()];
+    return hostResourceTypes_[resourceType.index()].ctor;
   }
+  // The JS-API's brand check of `value` against an imported resource type.
+  [[nodiscard]] bool isHostResource(JSContext* cx, ResourceTypeId resourceType,
+                                    HandleValue value, bool* result) const;
 
   const ComponentGuestResourceClass& guestResourceClass(
       ResourceTypeId resourceType) const {

@@ -63,6 +63,7 @@ function callbacksComponent({
       (func (export "impl-call") (param i32 i32) (result i32)
         (i32.add (i32.mul (local.get 0) (i32.const 100)) (local.get 1)))
       (func (export "init") (call $register (i64.const 9)))
+      (func (export "use-listener") (param i32) (call $drop-listener (local.get 0)))
       ${start ? `(func $start (call $register (i64.const 1))) (start $start)` : ""})
     (core instance $m (instantiate $M (with "" (instance
       (export "new-listener" (func $new-listener'))
@@ -79,6 +80,8 @@ function callbacksComponent({
       (canon lift (core func $m "impl-call")))` : ""}
     (func (export "register") (param "closure-ptr" u64)
       (canon lift (core func $m "register")))
+    (func (export "use-listener") (param "listener" (borrow $event-listener))
+      (canon lift (core func $m "use-listener")))
     ${init ? `(func $init (canon lift (core func $m "init")))
               (export "init" (external-id "wasm:js/init") (func $init))` : ""}
   )`), options);
@@ -100,7 +103,7 @@ function instantiate(component) {
 // guest constructed for it.
 {
   const { exports, listeners, dropped } = instantiate(callbacksComponent());
-  assertDeepEq(Reflect.ownKeys(exports).sort(), ["EventListener", "register"]);
+  assertDeepEq(Reflect.ownKeys(exports).sort(), ["EventListener", "register", "useListener"]);
   exports.register(7n);
   exports.register(8n);
   assertEq(listeners.length, 2);
@@ -132,6 +135,27 @@ function instantiate(component) {
   assertErrorMessage(() => ctor(1n), TypeError, /must be invoked with 'new'/);
   const constructed = new ctor(3n);
   assertEq(constructed(4), 304);
+}
+
+// Callbacks are brand checked by the callback constructor that constructed
+// them, rather than with `instanceof`.
+{
+  const { exports, listeners } = instantiate(callbacksComponent());
+  exports.register(1n);
+  const [listener] = listeners;
+  exports.useListener(listener);
+  const ctor = Object.getPrototypeOf(listener).constructor;
+  exports.useListener(new ctor(2n));
+  for (const fake of [Object.setPrototypeOf(() => {}, ctor.prototype),
+                      Object.create(ctor.prototype)]) {
+    assertEq(fake instanceof ctor, true);
+    assertErrorMessage(() => exports.useListener(fake), TypeError,
+                       /not a resource of the expected type/);
+  }
+  const other = instantiate(callbacksComponent());
+  other.exports.register(1n);
+  assertErrorMessage(() => exports.useListener(other.listeners[0]), TypeError,
+                     /not a resource of the expected type/);
 }
 
 // Callbacks can't be constructed before the component is instantiated, such

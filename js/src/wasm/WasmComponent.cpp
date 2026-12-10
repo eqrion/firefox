@@ -23,6 +23,7 @@
 #  include "threading/ExclusiveData.h"
 #  include "util/Text.h"
 #  include "vm/GlobalObject.h"
+#  include "vm/Interpreter.h"
 #  include "vm/MutexIDs.h"
 #  include "vm/ObjectOperations.h"
 #  include "wasm/WasmComponentAdapter.h"
@@ -2021,11 +2022,18 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   TraceEdge(trc, &liftCallEnteredGuestGlobal_, "entered guest global");
   TraceEdge(trc, &mayLeaveGlobal_, "may leave global");
   handles_.trace(trc);
-  hostResourceCtors_.trace(trc);
+  hostResourceTypes_.trace(trc);
   guestResourceClasses_.trace(trc);
   for (ComponentCallScope& scope : callScopes_) {
     scope.trace(trc);
   }
+}
+
+void ComponentHostResourceType::trace(JSTracer* trc) {
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &ctor,
+                                          "host resource constructor");
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &proto,
+                                          "host resource prototype");
 }
 
 void ComponentGuestResourceClass::trace(JSTracer* trc) {
@@ -2477,6 +2485,8 @@ enum CallbackConstructorSlots {
 enum CallbackSlots {
   CallbackSlot_Impl,
   CallbackSlot_Func,
+  // The callback constructor that constructed it, for the brand check.
+  CallbackSlot_Constructor,
 };
 
 // A callback, which calls the call method of its impl.
@@ -2535,6 +2545,7 @@ static bool CallbackConstructorConstruct(JSContext* cx, unsigned argc,
   }
   callback->initExtendedSlot(CallbackSlot_Impl, ObjectValue(*impl));
   callback->initExtendedSlot(CallbackSlot_Func, func);
+  callback->initExtendedSlot(CallbackSlot_Constructor, ObjectValue(callee));
   args.rval().setObject(*callback);
   return true;
 }
@@ -2659,7 +2670,9 @@ bool ComponentInstance::readCallbacksImport(
       if (!callbackCtor) {
         return false;
       }
-      hostResourceCtors_[resourceType.index()] = callbackCtor;
+      hostResourceTypes_[resourceType.index()].ctor = callbackCtor;
+      hostResourceTypes_[resourceType.index()].brand =
+          ComponentHostResourceType::Brand::Callback;
     } else if (exp.desc.sort() == ComponentSort::Func &&
                exp.name.annotations.contains(
                    ComponentNameAnnotation::Constructor)) {
@@ -2717,6 +2730,97 @@ void ComponentInstance::setCallbackImplClasses() {
   }
 }
 
+// Whether InstanceofOperator with `ctor` is equivalent to checking for its
+// prototype on the value's prototype chain, as long as nothing shadows
+// %Function.prototype%[%Symbol.hasInstance%]. Returns the prototype if so.
+static bool PrototypeBrand(JSContext* cx, HandleObject ctor,
+                           MutableHandleObject proto) {
+  proto.set(nullptr);
+  if (!ctor->is<JSFunction>()) {
+    return true;
+  }
+  RootedId prototypeId(cx, NameToId(cx->names().prototype));
+  Rooted<mozilla::Maybe<PropertyDescriptor>> desc(cx);
+  if (!GetOwnPropertyDescriptor(cx, ctor, prototypeId, &desc)) {
+    return false;
+  }
+  if (desc.isNothing() || !desc->isDataDescriptor() || desc->writable() ||
+      desc->configurable() || !desc->value().isObject()) {
+    return true;
+  }
+
+  NativeObject* holder;
+  PropertyResult hasInstance;
+  if (!LookupPropertyPure(
+          cx, ctor, PropertyKey::Symbol(cx->wellKnownSymbols().hasInstance),
+          &holder, &hasInstance) ||
+      !hasInstance.isNativeProperty() ||
+      holder != &cx->global()->getPrototype(JSProto_Function)) {
+    return true;
+  }
+  proto.set(&desc->value().toObject());
+  return true;
+}
+
+bool ComponentInstance::setHostResourceCtor(JSContext* cx,
+                                            ResourceTypeId resourceType,
+                                            HandleObject ctor) {
+  RootedObject proto(cx);
+  if (!PrototypeBrand(cx, ctor, &proto)) {
+    return false;
+  }
+  ComponentHostResourceType& hostType =
+      hostResourceTypes_[resourceType.index()];
+  hostType.ctor = ctor;
+  hostType.proto = proto;
+  hostType.brand = proto ? ComponentHostResourceType::Brand::Prototype
+                         : ComponentHostResourceType::Brand::Instanceof;
+  return true;
+}
+
+bool ComponentInstance::isHostResource(JSContext* cx,
+                                       ResourceTypeId resourceType,
+                                       HandleValue value, bool* result) const {
+  using Brand = ComponentHostResourceType::Brand;
+  const ComponentHostResourceType& hostType =
+      hostResourceTypes_[resourceType.index()];
+  MOZ_ASSERT(hostType.ctor);
+  switch (hostType.brand) {
+    case Brand::Instanceof: {
+      RootedObject ctor(cx, hostType.ctor);
+      return InstanceofOperator(cx, ctor, value, result);
+    }
+    case Brand::Prototype: {
+      *result = false;
+      if (!value.isObject()) {
+        return true;
+      }
+      JSObject* obj = &value.toObject();
+      while (obj->hasStaticPrototype()) {
+        obj = obj->staticPrototype();
+        if (!obj) {
+          return true;
+        }
+        if (obj == hostType.proto) {
+          *result = true;
+          return true;
+        }
+      }
+      RootedObject proto(cx, hostType.proto);
+      return IsPrototypeOf(cx, proto, obj, result);
+    }
+    case Brand::Callback: {
+      *result = IsNativeFunction(value, CallCallback) &&
+                &value.toObject()
+                        .as<JSFunction>()
+                        .getExtendedSlot(CallbackSlot_Constructor)
+                        .toObject() == hostType.ctor;
+      return true;
+    }
+  }
+  MOZ_CRASH("unexpected brand");
+}
+
 bool ComponentInstance::readImports(JSContext* cx,
                                     ComponentInstantiation& instantiation,
                                     HandleObject importObj) {
@@ -2729,7 +2833,7 @@ bool ComponentInstance::readImports(JSContext* cx,
   JS::RootedVector<JSObject*>& importValues = instantiation.importValues;
   size_t numResourceTypes = component_->resourceTypes().length();
   if (!importValues.resize(component_->imports().length()) ||
-      !hostResourceCtors_.resize(numResourceTypes) ||
+      !hostResourceTypes_.resize(numResourceTypes) ||
       !guestResourceClasses_.resize(numResourceTypes)) {
     ReportOutOfMemory(cx);
     return false;
@@ -2847,8 +2951,7 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
                                 JSMSG_WASM_COMPONENT_RESOURCE_CLASS_IMPORT);
       return false;
     }
-    hostResourceCtors_[resourceType->index()] = ctor;
-    return true;
+    return setHostResourceCtor(cx, *resourceType, ctor);
   }
 
   if (desc.sort() == ComponentSort::Instance) {

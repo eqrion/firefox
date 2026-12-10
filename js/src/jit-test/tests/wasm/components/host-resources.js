@@ -380,12 +380,29 @@ for (const R of [undefined, null, true, 1, "Map", 1n, Symbol(), {}, [], Map.prot
   assertEq(identity(marker), marker);
   assertErrorMessage(() => identity(new H()), TypeError, /not a resource of the expected type/);
 
-  class C {}
-  const { identity: identityC } = branded(C);
+  function F() {}
+  const { identity: identityF } = branded(F);
   const value = {};
-  assertErrorMessage(() => identityC(value), TypeError, /not a resource of the expected type/);
+  assertErrorMessage(() => identityF(value), TypeError, /not a resource of the expected type/);
+  Object.defineProperty(F, Symbol.hasInstance, { value: () => true });
+  assertEq(identityF(value), value);
+}
+
+// For a constructor with the default Symbol.hasInstance and a non-writable,
+// non-configurable prototype, as for a class, the check looks for the
+// prototype on the prototype chain, ignoring a later Symbol.hasInstance.
+{
+  class C {}
+  const { identity } = branded(C);
+  const value = {};
   Object.defineProperty(C, Symbol.hasInstance, { value: () => true });
-  assertEq(identityC(value), value);
+  assertErrorMessage(() => identity(value), TypeError, /not a resource of the expected type/);
+  Object.setPrototypeOf(value, C.prototype);
+  assertEq(identity(value), value);
+  const viaProxy = Object.create(new Proxy(new C(), {}));
+  assertEq(identity(viaProxy), viaProxy);
+  assertErrorMessage(() => identity(new Proxy({}, {})), TypeError,
+                     /not a resource of the expected type/);
 }
 
 // An arrow function links, but has no prototype so nothing passes.
