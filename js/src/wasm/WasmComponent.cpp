@@ -445,6 +445,40 @@ bool ComponentType::refersToDefinedResource() const {
   return typeDef_ && typeDef_->refersToDefinedResource();
 }
 
+bool ComponentType::containsBorrow() const {
+  auto containsBorrow = [](const mozilla::Maybe<ComponentType>& t) {
+    return t && t->containsBorrow();
+  };
+  switch (kind_) {
+    case ComponentTypeKind::Borrow:
+      return true;
+    case ComponentTypeKind::List:
+      return asList().containsBorrow();
+    case ComponentTypeKind::Tuple:
+      return std::any_of(
+          asTuple().begin(), asTuple().end(),
+          [](const ComponentType& t) { return t.containsBorrow(); });
+    case ComponentTypeKind::Record:
+      return std::any_of(asRecord().begin(), asRecord().end(),
+                         [](const ComponentRecordField& f) {
+                           return f.type.containsBorrow();
+                         });
+    case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
+      return std::any_of(asVariant().begin(), asVariant().end(),
+                         [&](const ComponentVariantCase& c) {
+                           return containsBorrow(c.type);
+                         });
+    case ComponentTypeKind::Option:
+      return asOption().containsBorrow();
+    case ComponentTypeKind::Result:
+      return containsBorrow(asResult().type) ||
+             containsBorrow(asResult().errorType);
+    default:
+      return false;
+  }
+}
+
 static bool RefersToDefinedResource(const mozilla::Maybe<ComponentType>& type) {
   return type && type->refersToDefinedResource();
 }

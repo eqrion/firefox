@@ -94,43 +94,9 @@ using ValueLocVector = Vector<ValueLoc, 8, SystemAllocPolicy>;
 //
 // Canonical ABI types.
 
-// Whether a value of `type` can contain a borrow.
-static bool ContainsBorrow(const ComponentType& type) {
-  auto containsBorrow = [](const mozilla::Maybe<ComponentType>& t) {
-    return t && ContainsBorrow(*t);
-  };
-  switch (type.kind()) {
-    case ComponentTypeKind::Borrow:
-      return true;
-    case ComponentTypeKind::List:
-      return ContainsBorrow(type.asList());
-    case ComponentTypeKind::Tuple:
-      return std::any_of(
-          type.asTuple().begin(), type.asTuple().end(),
-          [](const ComponentType& t) { return ContainsBorrow(t); });
-    case ComponentTypeKind::Record:
-      return std::any_of(
-          type.asRecord().begin(), type.asRecord().end(),
-          [](const ComponentRecordField& f) { return ContainsBorrow(f.type); });
-    case ComponentTypeKind::Variant:
-    case ComponentTypeKind::Union:
-      return std::any_of(type.asVariant().begin(), type.asVariant().end(),
-                         [&](const ComponentVariantCase& c) {
-                           return containsBorrow(c.type);
-                         });
-    case ComponentTypeKind::Option:
-      return ContainsBorrow(type.asOption());
-    case ComponentTypeKind::Result:
-      return containsBorrow(type.asResult().type) ||
-             containsBorrow(type.asResult().errorType);
-    default:
-      return false;
-  }
-}
-
 static bool ParamsContainBorrow(const ComponentFuncType& funcType) {
   return std::any_of(funcType.paramTypes.begin(), funcType.paramTypes.end(),
-                     [](const ComponentType& t) { return ContainsBorrow(t); });
+                     [](const ComponentType& t) { return t.containsBorrow(); });
 }
 
 // The resource type of an own or borrow.

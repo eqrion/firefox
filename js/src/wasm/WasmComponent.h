@@ -223,6 +223,9 @@ class ComponentType {
   // See ComponentTypeDef::refersToDefinedResource.
   bool refersToDefinedResource() const;
 
+  // Whether a value of this type can contain a borrow.
+  bool containsBorrow() const;
+
   bool isHandle() const {
     return kind_ == ComponentTypeKind::Own ||
            kind_ == ComponentTypeKind::Borrow;
