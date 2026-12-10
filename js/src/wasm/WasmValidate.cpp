@@ -5456,6 +5456,7 @@ enum class ComponentTypeKindRaw : uint8_t {
   Result = 0x6a,
   Own = 0x69,
   Borrow = 0x68,
+  Union = 0x62,
 
   Func = 0x40,
   AsyncFunc = 0x43,
@@ -5468,6 +5469,64 @@ enum class ComponentTypeKindRaw : uint8_t {
 
 [[nodiscard]] static bool DecodeComponentInstanceType(
     Decoder& d, const ComponentTypeScope& outer, ComponentType* t);
+
+[[nodiscard]] static bool DecodeComponentUnionCases(
+    Decoder& d, ComponentTypeScope& scope, ComponentVariantCaseVector* cases) {
+  // Union cases have the same name uniqueness requirement as imports.
+  StronglyUniqueNameSet caseNameDedup;
+
+  uint32_t numCases;
+  if (!d.readVarU32(&numCases)) {
+    return d.fail("expected number of union cases");
+  }
+  if (numCases == 0) {
+    return d.fail("unions must have at least one case");
+  }
+  if (numCases > MaxComponentVariantCases) {
+    return d.failf("too many union cases (max %d)", MaxComponentVariantCases);
+  }
+  if (!cases->reserve(numCases)) {
+    return false;
+  }
+
+  for (uint32_t i = 0; i < numCases; i++) {
+    CacheableName name;
+    bool duplicate;
+    if (!DecodeComponentNameNoAnnotations(d, "union case", &name)) {
+      return false;
+    }
+    if (!caseNameDedup.add(name.utf8Bytes(), &duplicate)) {
+      return false;
+    }
+    if (duplicate) {
+      return d.failf("union case name \"%.*s\" is not strongly-unique",
+                     ComponentName_Printf(name));
+    }
+
+    ComponentType type;
+    if (!DecodeComponentValType(d, scope, &type)) {
+      return false;
+    }
+    if (type.kind() == ComponentTypeKind::Union ||
+        type.kind() == ComponentTypeKind::Option ||
+        type.kind() == ComponentTypeKind::Result) {
+      return d.failf("union case \"%.*s\" cannot be a union, option or result",
+                     ComponentName_Printf(name));
+    }
+
+    for (const ComponentVariantCase& other : *cases) {
+      if (!AreDistinguishable(type, *other.type)) {
+        return d.failf(
+            "union cases \"%.*s\" and \"%.*s\" are not distinguishable",
+            ComponentName_Printf(other.name), ComponentName_Printf(name));
+      }
+    }
+
+    cases->infallibleAppend(
+        ComponentVariantCase{std::move(name), mozilla::Some(type)});
+  }
+  return true;
+}
 
 [[nodiscard]] static bool DecodeComponentType(Decoder& d,
                                               ComponentTypeScope& scope) {
@@ -5600,6 +5659,14 @@ enum class ComponentTypeKindRaw : uint8_t {
       }
 
       if (!ComponentType::variant(std::move(cases), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Union): {
+      ComponentVariantCaseVector cases;
+      if (!DecodeComponentUnionCases(d, scope, &cases) ||
+          !ComponentType::union_(std::move(cases), &t)) {
         return false;
       }
     } break;

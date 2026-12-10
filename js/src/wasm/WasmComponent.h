@@ -104,6 +104,7 @@ enum class ComponentTypeKind : uint8_t {
   Result = 0x6a,
   Own = 0x69,
   Borrow = 0x68,
+  Union = 0x62,
 
   Func = 0x40,  // async func types are not a separate kind
   Component = 0x41,
@@ -134,7 +135,8 @@ inline bool ComponentTypeKindIsValueType(ComponentTypeKind kind) {
          (ComponentTypeKind::Borrow <= kind &&
           kind <= ComponentTypeKind::Record &&
           int(kind) != 0x6c  // the one weird gap in the binary
-         );
+          ) ||
+         kind == ComponentTypeKind::Union;
 }
 
 // Forward declarations to satisfy the methods in ComponentType
@@ -183,6 +185,8 @@ class ComponentType {
   }
   static bool record(ComponentRecordFieldVector&& fields, ComponentType* type);
   static bool variant(ComponentVariantCaseVector&& cases, ComponentType* type);
+  // Every case of a union has a payload.
+  static bool union_(ComponentVariantCaseVector&& cases, ComponentType* type);
   static bool list(ComponentType&& elemType, ComponentType* type);
   static bool tuple(ComponentTypeVector&& items, ComponentType* type);
   static bool flags(CacheableNameVector&& labels, ComponentType* type);
@@ -202,6 +206,7 @@ class ComponentType {
   const ComponentRecordFieldVector& asRecord() const;
   // Appends the type of each field of a record type.
   [[nodiscard]] bool recordFieldTypes(ComponentTypeVector* types) const;
+  // The cases of a variant or a union, which despecializes to a variant.
   const ComponentVariantCaseVector& asVariant() const;
   ComponentType asList() const;
   const ComponentTypeVector& asTuple() const;
@@ -217,6 +222,11 @@ class ComponentType {
 
   // See ComponentTypeDef::refersToDefinedResource.
   bool refersToDefinedResource() const;
+
+  bool isHandle() const {
+    return kind_ == ComponentTypeKind::Own ||
+           kind_ == ComponentTypeKind::Borrow;
+  }
 
   // Whether the type is any kind of resource type (defined or `(sub resource)`)
   bool isAnyResource() const {
@@ -598,9 +608,34 @@ uint32_t CanonElemSize(const ComponentType& type);
 // The size in bytes of the discriminant of a variant-like type.
 uint32_t CanonVariantDiscriminantSize(const ComponentType& type);
 
-// The offset of the payload in a variant-like type (variant, enum, option, or
-// result) in memory.
+// The offset of the payload in a variant-like type (variant, union, enum,
+// option, or result) in memory.
 uint32_t CanonVariantPayloadOffset(const ComponentType& type);
+
+// The distinguishable kinds of a union case's payload, other than the resource
+// kinds of own and borrow types. The values match the result of
+// ComponentJSValueDistinguishableKind.
+enum class ComponentDistinguishableKind : uint8_t {
+  Numeric,
+  String,
+  List,
+  Object,
+
+  Limit,
+};
+using ComponentDistinguishableKinds =
+    mozilla::EnumSet<ComponentDistinguishableKind>;
+
+// Returns the distinguishable kinds of `type`, which may be a union case's
+// payload type. Own and borrow types have none, because they are distinguished
+// by their resource type instead.
+ComponentDistinguishableKinds GetDistinguishableKinds(
+    const ComponentType& type);
+
+// Whether two union case payload types are distinguishable: they don't share a
+// distinguishable kind, and aren't own or borrow handles of the same resource
+// type.
+bool AreDistinguishable(const ComponentType& a, const ComponentType& b);
 
 // Converts a label to a JS identifier with the JS-API's PascalCase (for types)
 // or CamelCase (for everything else), or leaves it as is (for enum/variant

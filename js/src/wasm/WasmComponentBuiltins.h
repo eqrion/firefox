@@ -114,6 +114,17 @@ int32_t ComponentIsJSValueNullOrUndefined(Instance* instance, void* valueRef);
 
 //////////////////////////////////////////////////////////////////////////////
 //
+// Unions.
+
+// Returns the ComponentDistinguishableKind of a value that isn't a resource.
+// Throws a TypeError if it has none.
+int32_t ComponentJSValueDistinguishableKind(Instance* instance, void* valueRef);
+
+// Throws a TypeError for a value that matches no case of a union.
+int32_t ComponentThrowNoUnionCase(Instance* instance);
+
+//////////////////////////////////////////////////////////////////////////////
+//
 // Scalar lists.
 
 // Copies from (ptr, length) into a JS typed array. Traps if the source list
@@ -196,6 +207,15 @@ int64_t ComponentResourceDrop(Instance* instance, void* selfRef, int32_t handle,
 int32_t ComponentJSValueToResource(Instance* instance, void* selfRef,
                                    void* valueRef, int32_t resourceType,
                                    int32_t borrow);
+// Whether a value is a resource of `resourceType`, which is false for a
+// resource type defined by the component.
+int32_t ComponentJSValueIsHostResource(Instance* instance, void* selfRef,
+                                       void* valueRef, int32_t resourceType);
+// ComponentJSValueToResource for a value that is known to be a resource of the
+// imported `resourceType`.
+int32_t ComponentHostResourceToHandle(Instance* instance, void* selfRef,
+                                      void* valueRef, int32_t resourceType,
+                                      int32_t borrow);
 // ToJSValue for an own or borrow of `resourceType`, from its handle in the
 // instance's table. An own is removed from the table, and a borrow is lent to
 // the current call. Traps for a bad handle.

@@ -459,6 +459,48 @@ int32_t wasm::ComponentIsJSValueNullOrUndefined(Instance* instance,
 
 //////////////////////////////////////////////////////////////////////////////
 //
+// Unions.
+
+int32_t wasm::ComponentJSValueDistinguishableKind(Instance* instance,
+                                                  void* valueRef) {
+  MOZ_ASSERT(SASigComponentJSValueDistinguishableKind.failureMode ==
+             FailureMode::FailOnNegI32);
+  JSContext* cx = instance->cx();
+  RootedValue value(cx, AnyRef::fromCompiledCode(valueRef).toJSValue());
+
+  if (value.isString()) {
+    return int32_t(ComponentDistinguishableKind::String);
+  }
+  if (value.isBoolean() || value.isNumber() || value.isBigInt()) {
+    return int32_t(ComponentDistinguishableKind::Numeric);
+  }
+  if (!value.isObject()) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_COMPONENT_NO_UNION_CASE);
+    return -1;
+  }
+
+  RootedObject obj(cx, &value.toObject());
+  bool isArray;
+  if (!IsArray(cx, obj, &isArray)) {
+    return -1;
+  }
+  if (isArray || obj->canUnwrapAs<TypedArrayObject>()) {
+    return int32_t(ComponentDistinguishableKind::List);
+  }
+  return int32_t(ComponentDistinguishableKind::Object);
+}
+
+int32_t wasm::ComponentThrowNoUnionCase(Instance* instance) {
+  MOZ_ASSERT(SASigComponentThrowNoUnionCase.failureMode ==
+             FailureMode::FailOnNegI32);
+  JS_ReportErrorNumberUTF8(instance->cx(), GetErrorMessage, nullptr,
+                           JSMSG_WASM_COMPONENT_NO_UNION_CASE);
+  return -1;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+//
 // Scalar lists.
 
 static JSObject* NewTypedArray(JSContext* cx, Scalar::Type type,
@@ -1000,6 +1042,44 @@ int32_t wasm::ComponentJSValueToResource(Instance* instance, void* selfRef,
                              JSMSG_WASM_COMPONENT_BAD_RESOURCE);
     return -1;
   }
+  return ComponentHostResourceToHandle(instance, selfRef, valueRef,
+                                       resourceType, borrow);
+}
+
+int32_t wasm::ComponentJSValueIsHostResource(Instance* instance, void* selfRef,
+                                             void* valueRef,
+                                             int32_t resourceType) {
+  MOZ_ASSERT(SASigComponentJSValueIsHostResource.failureMode ==
+             FailureMode::FailOnNegI32);
+  JSContext* cx = instance->cx();
+  RootedValue value(cx, AnyRef::fromCompiledCode(valueRef).toJSValue());
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+
+  // TODO(wasm-cm): Check for resources of types defined by the component, once
+  // they can be passed to JS.
+  RootedObject ctor(cx, componentInstance.hostResourceCtor(
+                            ResourceTypeId(uint32_t(resourceType))));
+  if (!ctor) {
+    return 0;
+  }
+  bool isInstance;
+  if (!InstanceofOperator(cx, ctor, value, &isInstance)) {
+    return -1;
+  }
+  return isInstance;
+}
+
+int32_t wasm::ComponentHostResourceToHandle(Instance* instance, void* selfRef,
+                                            void* valueRef,
+                                            int32_t resourceType,
+                                            int32_t borrow) {
+  MOZ_ASSERT(SASigComponentHostResourceToHandle.failureMode ==
+             FailureMode::FailOnNegI32);
+  JSContext* cx = instance->cx();
+  RootedValue value(cx, AnyRef::fromCompiledCode(valueRef).toJSValue());
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  ResourceTypeId id{uint32_t(resourceType)};
+  MOZ_ASSERT(componentInstance.hostResourceCtor(id));
 
   ComponentResourceHandle handle;
   handle.resourceType.emplace(id);

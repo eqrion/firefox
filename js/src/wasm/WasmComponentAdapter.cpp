@@ -113,6 +113,7 @@ static bool ContainsBorrow(const ComponentType& type) {
           type.asRecord().begin(), type.asRecord().end(),
           [](const ComponentRecordField& f) { return ContainsBorrow(f.type); });
     case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
       return std::any_of(type.asVariant().begin(), type.asVariant().end(),
                          [&](const ComponentVariantCase& c) {
                            return containsBorrow(c.type);
@@ -244,8 +245,8 @@ static ScalarMemoryOps GetDiscriminantMemoryOps(const ComponentType& type) {
   return GetUintMemoryOps(CanonVariantDiscriminantSize(type));
 }
 
-// How a variant-like type (variant, enum, option, or result) is represented in
-// JS.
+// How a variant-like type (variant, union, enum, option, or result) is
+// represented in JS.
 enum class VariantRepr {
   // An object with a `kind`, and a `value` if the case has a payload. This is
   // for variants, results outside of return position, and options that are the
@@ -255,6 +256,8 @@ enum class VariantRepr {
   Optional,
   // The case's label. This is for enums.
   Label,
+  // The payload. This is for unions.
+  Payload,
 };
 
 // The representation of a variant-like type, which is `parentIsOption` if it is
@@ -264,6 +267,8 @@ static VariantRepr GetVariantRepr(const ComponentType& type,
   switch (type.kind()) {
     case ComponentTypeKind::Enum:
       return VariantRepr::Label;
+    case ComponentTypeKind::Union:
+      return VariantRepr::Payload;
     case ComponentTypeKind::Option:
       return parentIsOption ? VariantRepr::Object : VariantRepr::Optional;
     default:
@@ -285,6 +290,7 @@ using VariantCaseVector = Vector<VariantCase, 4, SystemAllocPolicy>;
                                           VariantCaseVector* cases) {
   switch (type.kind()) {
     case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
       for (const ComponentVariantCase& c : type.asVariant()) {
         if (!cases->append(VariantCase{c.name.utf8Bytes(), c.type})) {
           return false;
@@ -1301,11 +1307,17 @@ class MOZ_STACK_CLASS LiftLowerBuilder : public AdapterBuilder {
   [[nodiscard]] bool emitToJSValueVariant(const ComponentType& type,
                                           const ValueLoc& loc,
                                           bool parentIsOption);
-  // ToComponentValue for the payload of a case, if any, to `payloadLoc`.
+  // ToComponentValue for a union, which selects a case by the value's
+  // distinguishable kind.
+  [[nodiscard]] bool emitToComponentValueUnion(const ComponentType& type,
+                                               Local jsValue,
+                                               const ValueLoc& loc);
+  // ToComponentValue for the payload of a case, if any, to `payloadLoc`, where
+  // `toComponentValue(loc)` emits the conversion of the payload to `loc`.
+  template <typename F>
   [[nodiscard]] bool emitPayloadToComponentValue(
-      const mozilla::Maybe<ComponentType>& caseType, Local jsValue,
-      const ValueLoc& payloadLoc, const ValTypeVector& joinedTypes,
-      bool parentIsOption);
+      const mozilla::Maybe<ComponentType>& caseType, const ValueLoc& payloadLoc,
+      const ValTypeVector& joinedTypes, F toComponentValue);
   // ToJSValue for the payload of a case at `payloadLoc`, where `joinedTypes`
   // are the flat types of the payloads of all the cases, and `parentIsOption`
   // is whether the variant is an option.
@@ -1797,9 +1809,14 @@ bool LiftLowerBuilder::emitResultCaseToComponentValue(const ComponentType& type,
   emitSetScalar(GetDiscriminantMemoryOps(type), loc);
 
   // Write the payload.
-  return emitPayloadToComponentValue(
-      caseIndex == 0 ? resultType.type : resultType.errorType, jsPayload,
-      GetPayloadLoc(type, loc), joinedTypes, /*inOption=*/false);
+  const mozilla::Maybe<ComponentType>& caseType =
+      caseIndex == 0 ? resultType.type : resultType.errorType;
+  auto toComponentValue = [&](const ValueLoc& dest) {
+    return emitToComponentValue(*caseType, jsPayload, dest,
+                                /*inOption=*/false);
+  };
+  return emitPayloadToComponentValue(caseType, GetPayloadLoc(type, loc),
+                                     joinedTypes, toComponentValue);
 }
 
 void LiftLowerBuilder::emitWrapInteger(ComponentTypeKind kind) {
@@ -1872,6 +1889,8 @@ bool LiftLowerBuilder::emitToComponentValue(const ComponentType& type,
     case ComponentTypeKind::Result:
       return emitToComponentValueVariant(type, jsValue, loc,
                                          /*parentIsOption=*/parentIsOption);
+    case ComponentTypeKind::Union:
+      return emitToComponentValueUnion(type, jsValue, loc);
     case ComponentTypeKind::Own:
     case ComponentTypeKind::Borrow:
       selfGet();
@@ -1942,6 +1961,7 @@ bool LiftLowerBuilder::emitToJSValue(const ComponentType& type,
     case ComponentTypeKind::Flags:
       return emitToJSValueFlags(type, loc);
     case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
     case ComponentTypeKind::Enum:
     case ComponentTypeKind::Option:
     case ComponentTypeKind::Result:
@@ -2743,9 +2763,12 @@ bool LiftLowerBuilder::emitToComponentValueVariant(const ComponentType& type,
       localSet(payload);
     }
 
-    if (!emitPayloadToComponentValue(
-            c.type, payload, payloadLoc, joinedTypes,
-            /*parentIsOption=*/type.kind() == ComponentTypeKind::Option)) {
+    bool parentIsOption = type.kind() == ComponentTypeKind::Option;
+    auto toComponentValue = [&](const ValueLoc& dest) {
+      return emitToComponentValue(*c.type, payload, dest, parentIsOption);
+    };
+    if (!emitPayloadToComponentValue(c.type, payloadLoc, joinedTypes,
+                                     toComponentValue)) {
       return false;
     }
     br(depth);
@@ -2771,6 +2794,8 @@ bool LiftLowerBuilder::emitToComponentValueVariant(const ComponentType& type,
 //   (local.set $result ToJSValue(T, payload))  ;; or undefined
 //   ;; VariantRepr::Label
 //   (local.set $result (global.get $label))
+//   ;; VariantRepr::Payload
+//   (local.set $result ToJSValue(T, payload))
 //   ;; default
 //   (call $ComponentTrap (i32.const BadDiscriminant))
 //   unreachable
@@ -2825,6 +2850,11 @@ bool LiftLowerBuilder::emitToJSValueVariant(const ComponentType& type,
           return false;
         }
         break;
+      case VariantRepr::Payload:
+        if (!emitPayloadToJSValue(*c.type, payloadLoc, joinedTypes, isOption)) {
+          return false;
+        }
+        break;
       default:
         MOZ_CRASH("invalid variant repr");
     }
@@ -2851,14 +2881,121 @@ bool LiftLowerBuilder::emitToJSValueVariant(const ComponentType& type,
   return true;
 }
 
+// ToComponentValue for a union, which selects the first case whose payload type
+// has the distinguishable kind of `$jsValue`, checking resource kinds first:
+//
+//   block $found
+//     ;; for each case i with an own or borrow of resource type R
+//     (local.set $disc (i32.const i))
+//     (br_if $found (call $ComponentJSValueIsHostResource (global.get $self)
+//                                                         $jsValue
+//                                                         (i32.const R)))
+//     ;; emitCaseSwitch on (call $ComponentJSValueDistinguishableKind $jsValue)
+//     ;; for each kind, with the case i that has it
+//     (local.set $disc (i32.const i))
+//     (br $found)
+//     ;; for each kind that no case has
+//     (call $ComponentThrowNoUnionCase)
+//     unreachable
+//     ;; default: the kind is always a ComponentDistinguishableKind
+//     unreachable
+//   end
+//
+//   ;; store $disc to `loc`
+//   ;; emitCaseSwitch on $disc
+//   ;; case i, with a payload of type T
+//   ;; ToComponentValue(T, $jsValue) to the payload's location, except that an
+//   ;; own or borrow, which is already brand checked, is:
+//   (call $ComponentHostResourceToHandle (global.get $self) $jsValue
+//                                        (i32.const R) (i32.const borrow))
+//   ;; coerced to the joined flat types and zeroing the rest when flattened
+//   ;; default: the discriminant is always a case
+//   unreachable
+bool LiftLowerBuilder::emitToComponentValueUnion(const ComponentType& type,
+                                                 Local jsValue,
+                                                 const ValueLoc& loc) {
+  const ComponentVariantCaseVector& cases = type.asVariant();
+  ValTypeVector joinedTypes;
+  if (!loc.inMemory() && !GetJoinedTypes(type, &joinedTypes)) {
+    return false;
+  }
+
+  Local disc = addLocal(ValType::I32);
+  block(Op::Block);
+  for (size_t i = 0; i < cases.length(); i++) {
+    if (!cases[i].type->isHandle()) {
+      continue;
+    }
+    i32Const(int32_t(i));
+    localSet(disc);
+    selfGet();
+    localGet(jsValue);
+    i32Const(int32_t(ResourceTypeOf(component_, *cases[i].type).index()));
+    callBuiltin(Id::ComponentJSValueIsHostResource);
+    brIf(0);
+  }
+  auto emitKind = [&]() {
+    localGet(jsValue);
+    callBuiltin(Id::ComponentJSValueDistinguishableKind);
+  };
+  auto emitKindCase = [&](size_t kind, uint32_t depth) {
+    for (size_t i = 0; i < cases.length(); i++) {
+      if (GetDistinguishableKinds(*cases[i].type)
+              .contains(ComponentDistinguishableKind(kind))) {
+        i32Const(int32_t(i));
+        localSet(disc);
+        br(depth + 1);
+        return true;
+      }
+    }
+    callBuiltin(Id::ComponentThrowNoUnionCase);
+    op(Op::Unreachable);
+    return true;
+  };
+  auto emitUnreachable = [&]() { op(Op::Unreachable); };
+  if (!emitCaseSwitch(size_t(ComponentDistinguishableKind::Limit), emitKind,
+                      emitKindCase, emitUnreachable)) {
+    return false;
+  }
+  end();
+
+  localGet(disc);
+  emitSetScalar(GetDiscriminantMemoryOps(type), loc);
+
+  ValueLoc payloadLoc = GetPayloadLoc(type, loc);
+  auto emitCase = [&](size_t i, uint32_t depth) {
+    const ComponentType& caseType = *cases[i].type;
+    auto toComponentValue = [&](const ValueLoc& dest) {
+      if (!caseType.isHandle()) {
+        return emitToComponentValue(caseType, jsValue, dest,
+                                    /*inOption=*/false);
+      }
+      selfGet();
+      localGet(jsValue);
+      i32Const(int32_t(ResourceTypeOf(component_, caseType).index()));
+      i32Const(caseType.kind() == ComponentTypeKind::Borrow);
+      callBuiltin(Id::ComponentHostResourceToHandle);
+      emitSetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), dest);
+      return true;
+    };
+    if (!emitPayloadToComponentValue(cases[i].type, payloadLoc, joinedTypes,
+                                     toComponentValue)) {
+      return false;
+    }
+    br(depth);
+    return true;
+  };
+  auto emitIndex = [&]() { localGet(disc); };
+  return emitCaseSwitch(cases.length(), emitIndex, emitCase, emitUnreachable);
+}
+
+template <typename F>
 bool LiftLowerBuilder::emitPayloadToComponentValue(
-    const mozilla::Maybe<ComponentType>& caseType, Local jsValue,
-    const ValueLoc& payloadLoc, const ValTypeVector& joinedTypes,
-    bool parentIsOption) {
-  // If the payload goes in memory, just use normal emitToComponentValue.
+    const mozilla::Maybe<ComponentType>& caseType, const ValueLoc& payloadLoc,
+    const ValTypeVector& joinedTypes, F toComponentValue) {
+  // If the payload goes in memory, just convert it there.
   if (payloadLoc.inMemory()) {
-    return !caseType ||
-           emitToComponentValue(*caseType, jsValue, payloadLoc, parentIsOption);
+    return !caseType || toComponentValue(payloadLoc);
   }
 
   // Otherwise we're converting into locals. The dest locals for the payload
@@ -2874,8 +3011,7 @@ bool LiftLowerBuilder::emitPayloadToComponentValue(
 
     // Convert from JS value into flat locals for this specific case.
     LocalRange caseLocals = addLocalSpan(caseTypes);
-    if (!emitToComponentValue(*caseType, jsValue, ValueLoc::flat(caseLocals),
-                              parentIsOption)) {
+    if (!toComponentValue(ValueLoc::flat(caseLocals))) {
       return false;
     }
 

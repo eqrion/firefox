@@ -338,6 +338,19 @@ bool ComponentType::variant(ComponentVariantCaseVector&& cases,
   return true;
 }
 
+bool ComponentType::union_(ComponentVariantCaseVector&& cases,
+                           ComponentType* type) {
+  MOZ_ASSERT(std::all_of(cases.begin(), cases.end(),
+                         [](const ComponentVariantCase& c) { return c.type; }));
+  ComponentTypeDef* def =
+      js_new<ComponentTypeDef>(ComponentTypeSchema(std::move(cases)));
+  if (!def) {
+    return false;
+  }
+  *type = ComponentType(ComponentTypeKind::Union, def);
+  return true;
+}
+
 bool ComponentType::list(ComponentType&& elemType, ComponentType* type) {
   ComponentTypeDef* def =
       js_new<ComponentTypeDef>(ComponentTypeSchema(std::move(elemType)));
@@ -546,7 +559,8 @@ bool ComponentType::recordFieldTypes(ComponentTypeVector* types) const {
 }
 
 const ComponentVariantCaseVector& ComponentType::asVariant() const {
-  MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Variant);
+  MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Variant ||
+                     kind() == ComponentTypeKind::Union);
   return typeDef_->schema().as<ComponentVariantCaseVector>();
 }
 
@@ -756,7 +770,8 @@ HashNumber ComponentTypeHasher::hash(const ComponentType& t) {
         hash = AddComponentTypeToHash(hash, f.type);
       }
     } break;
-    case ComponentTypeKind::Variant: {
+    case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union: {
       const ComponentVariantCaseVector& cases = t.asVariant();
       for (const ComponentVariantCase& c : cases) {
         hash = mozilla::AddToHash(hash, HashName(c.name));
@@ -996,11 +1011,12 @@ static void ForEachFieldType(const ComponentType& type, F f) {
 }
 
 // Calls `f` with the payload type, if any, of each case of a variant-like type
-// (variant, enum, option, or result).
+// (variant, union, enum, option, or result).
 template <typename F>
 static void ForEachCaseType(const ComponentType& type, F f) {
   switch (type.kind()) {
     case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
       for (const ComponentVariantCase& c : type.asVariant()) {
         f(c.type);
       }
@@ -1029,6 +1045,7 @@ static void ForEachCaseType(const ComponentType& type, F f) {
 static size_t VariantLikeCases(const ComponentType& type) {
   switch (type.kind()) {
     case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
       return type.asVariant().length();
     case ComponentTypeKind::Enum:
       return type.asEnum().length();
@@ -1073,6 +1090,54 @@ uint32_t wasm::CanonVariantPayloadOffset(const ComponentType& type) {
                  CanonMaxCaseAlignment(type));
 }
 
+ComponentDistinguishableKinds wasm::GetDistinguishableKinds(
+    const ComponentType& type) {
+  using Kind = ComponentDistinguishableKind;
+  switch (type.kind()) {
+    case ComponentTypeKind::Bool:
+    case ComponentTypeKind::S8:
+    case ComponentTypeKind::U8:
+    case ComponentTypeKind::S16:
+    case ComponentTypeKind::U16:
+    case ComponentTypeKind::S32:
+    case ComponentTypeKind::U32:
+    case ComponentTypeKind::S64:
+    case ComponentTypeKind::U64:
+    case ComponentTypeKind::F32:
+    case ComponentTypeKind::F64:
+      return {Kind::Numeric};
+    case ComponentTypeKind::String:
+      return {Kind::String};
+    case ComponentTypeKind::Record:
+    case ComponentTypeKind::Variant:
+      return {Kind::Object};
+    case ComponentTypeKind::List:
+    case ComponentTypeKind::Tuple:
+      return {Kind::List};
+    case ComponentTypeKind::Char:
+    case ComponentTypeKind::Enum:
+      return {Kind::Numeric, Kind::String};
+    case ComponentTypeKind::Flags:
+      return {Kind::Numeric, Kind::Object};
+    case ComponentTypeKind::Own:
+    case ComponentTypeKind::Borrow:
+      return {};
+    default:
+      MOZ_CRASH("not a union case type");
+  }
+}
+
+static ComponentType HandleResourceType(const ComponentType& type) {
+  return type.kind() == ComponentTypeKind::Own ? type.asOwn() : type.asBorrow();
+}
+
+bool wasm::AreDistinguishable(const ComponentType& a, const ComponentType& b) {
+  if (a.isHandle() && b.isHandle()) {
+    return HandleResourceType(a) != HandleResourceType(b);
+  }
+  return (GetDistinguishableKinds(a) & GetDistinguishableKinds(b)).isEmpty();
+}
+
 uint32_t wasm::CanonAlignment(const ComponentType& type) {
   switch (type.kind()) {
     case ComponentTypeKind::Bool:
@@ -1104,6 +1169,7 @@ uint32_t wasm::CanonAlignment(const ComponentType& type) {
       return alignment;
     }
     case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
     case ComponentTypeKind::Enum:
     case ComponentTypeKind::Option:
     case ComponentTypeKind::Result: {
@@ -1132,6 +1198,7 @@ uint32_t wasm::CanonElemSize(const ComponentType& type) {
       return RoundUp(size, CanonAlignment(type));
     }
     case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union:
     case ComponentTypeKind::Enum:
     case ComponentTypeKind::Option:
     case ComponentTypeKind::Result: {
@@ -1302,7 +1369,8 @@ bool wasm::FlattenType(const ComponentType& type, ValTypeVector* results,
         return false;
       }
     } break;
-    case ComponentTypeKind::Variant: {
+    case ComponentTypeKind::Variant:
+    case ComponentTypeKind::Union: {
       // Flatten the discriminant
       if (!results->append(ValType::i32())) {
         return false;
