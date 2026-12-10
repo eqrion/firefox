@@ -2789,7 +2789,7 @@ bool WasmComponentObject::construct(JSContext* cx, unsigned argc, Value* vp) {
     }
     AutoPinBufferSourceLength pin(cx, sourceObj.get());
 
-    component = CompileComponent(*compileArgs, options.jsGlobalBuiltin,
+    component = CompileComponent(*compileArgs, options.componentBuiltins,
                                  bytecode, &error, &warnings, nullptr);
   }
 
@@ -5956,7 +5956,7 @@ struct CompileBufferTask : PromiseHelperTask {
   SharedModule module;
 #ifdef ENABLE_WASM_COMPONENTS
   bool isComponent = false;
-  bool jsGlobalBuiltin = false;
+  ComponentBuiltins componentBuiltins;
   SharedComponent component;
 #endif
   bool instantiate;
@@ -5979,7 +5979,7 @@ struct CompileBufferTask : PromiseHelperTask {
     if (isComponent) {
       options.setIsComponent();
     }
-    jsGlobalBuiltin = options.jsGlobalBuiltin;
+    componentBuiltins = options.componentBuiltins;
 #endif
     compileArgs = InitCompileArgs(cx, options, introducer);
     if (!compileArgs) {
@@ -5991,7 +5991,7 @@ struct CompileBufferTask : PromiseHelperTask {
   void execute() override {
 #ifdef ENABLE_WASM_COMPONENTS
     if (isComponent) {
-      component = CompileComponent(*compileArgs, jsGlobalBuiltin,
+      component = CompileComponent(*compileArgs, componentBuiltins,
                                    BytecodeBufferOrSource(std::move(bytecode)),
                                    &error, &warnings, nullptr);
       return;

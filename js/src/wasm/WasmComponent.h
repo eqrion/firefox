@@ -1102,8 +1102,8 @@ class Component : public JS::WasmComponent {
   // ComponentItem::itemIndex().
   CacheableNameVector coreExportAliasNames_;
 
-  // Whether the JS-API's `wasm:js/global` builtin is enabled for imports.
-  bool jsGlobalBuiltin_ = false;
+  // The JS-API builtins enabled for imports.
+  ComponentBuiltins builtins_;
 
   // See resourceTypes(). Several types can be the same resource type, as when
   // a resource type is exported with an ascribed (sub resource) bound, so this
@@ -1152,8 +1152,8 @@ class Component : public JS::WasmComponent {
  public:
   Component() = default;
 
-  bool jsGlobalBuiltin() const { return jsGlobalBuiltin_; }
-  void setJSGlobalBuiltin(bool enabled) { jsGlobalBuiltin_ = enabled; }
+  const ComponentBuiltins& builtins() const { return builtins_; }
+  void setBuiltins(const ComponentBuiltins& builtins) { builtins_ = builtins; }
 
   // --------------------------------------------------------------------------
   // Accessors and adders for each index space

@@ -209,7 +209,7 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
 
       // Components may request the same builtin twice.
       if (isJSGlobalBuiltin) {
-        this->jsGlobalBuiltin = true;
+        this->componentBuiltins.jsGlobal = true;
         continue;
       }
 
@@ -1136,7 +1136,7 @@ SharedModule wasm::CompileModule(const CompileArgs& args,
 
 #ifdef ENABLE_WASM_COMPONENTS
 SharedComponent wasm::CompileComponent(
-    const CompileArgs& args, bool jsGlobalBuiltin,
+    const CompileArgs& args, const ComponentBuiltins& builtins,
     const BytecodeBufferOrSource& bytecode, UniqueChars* error,
     UniqueCharsVector* warnings, JS::OptimizedEncodingListener* listener) {
   MutableComponent c = js_new<Component>();
@@ -1152,7 +1152,7 @@ SharedComponent wasm::CompileComponent(
     return nullptr;
   }
 
-  c->setJSGlobalBuiltin(jsGlobalBuiltin);
+  c->setBuiltins(builtins);
   return c;
 }
 #endif  // ENABLE_WASM_COMPONENTS

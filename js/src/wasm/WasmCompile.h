@@ -51,7 +51,7 @@ SharedModule CompileModule(const CompileArgs& args,
 
 #ifdef ENABLE_WASM_COMPONENTS
 SharedComponent CompileComponent(
-    const CompileArgs& args, bool jsGlobalBuiltin,
+    const CompileArgs& args, const ComponentBuiltins& builtins,
     const BytecodeBufferOrSource& bytecode, UniqueChars* error,
     UniqueCharsVector* warnings,
     JS::OptimizedEncodingListener* listener = nullptr);

@@ -2149,7 +2149,7 @@ static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
   mozilla::Span<const char> bytes =
       name.externalID ? name.externalID->utf8Bytes() : name.name.utf8Bytes();
   std::string_view specifier(bytes.data(), bytes.size());
-  if (!component.jsGlobalBuiltin() || !specifier.starts_with(JSGlobal)) {
+  if (!component.builtins().jsGlobal || !specifier.starts_with(JSGlobal)) {
     return mozilla::Nothing();
   }
   std::string_view path = specifier.substr(JSGlobal.size());

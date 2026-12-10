@@ -97,6 +97,12 @@ struct BuiltinModuleIds {
   }
 };
 
+// The JS-API builtins that the imports of a component can resolve to.
+struct ComponentBuiltins {
+  // `wasm:js/global` and its projections.
+  bool jsGlobal = false;
+};
+
 // Describes per-compilation settings that are controlled by an options bag
 // passed to compilation and validation functions. (Nonstandard extension
 // available under prefs.)
@@ -108,8 +114,7 @@ struct FeatureOptions {
         isBuiltinModule(false),
         isComponent(false),
         jsStringBuiltins(false),
-        jsStringConstants(false),
-        jsGlobalBuiltin(false) {}
+        jsStringConstants(false) {}
 
   // Whether we should try to disable our optimizing compiler. Only available
   // with `IsSimdPrivilegedContext`.
@@ -133,8 +138,8 @@ struct FeatureOptions {
   bool jsStringConstants;
   SharedChars jsStringConstantsNamespace;
 
-  // Enable the `wasm:js/global` builtin for components.
-  bool jsGlobalBuiltin;
+  // The builtins enabled for components.
+  ComponentBuiltins componentBuiltins;
 
   // Parse the compile options bag.
   [[nodiscard]] bool init(JSContext* cx, HandleValue val);
