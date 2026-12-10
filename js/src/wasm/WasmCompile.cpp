@@ -188,6 +188,8 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
 
     RootedValue jsStringModule(cx, StringValue(cx->names().jsStringModule));
     RootedValue jsGlobalBuiltin(cx, StringValue(cx->names().jsGlobalBuiltin));
+    RootedValue jsCallbacksBuiltin(cx,
+                                   StringValue(cx->names().jsCallbacksBuiltin));
     RootedValue nextBuiltin(cx);
     while (true) {
       bool done;
@@ -200,16 +202,23 @@ bool FeatureOptions::init(JSContext* cx, HandleValue val) {
 
       bool jsStringBuiltins;
       bool isJSGlobalBuiltin;
+      bool isJSCallbacksBuiltin;
       if (!JS::LooselyEqual(cx, nextBuiltin, jsStringModule,
                             &jsStringBuiltins) ||
           !JS::LooselyEqual(cx, nextBuiltin, jsGlobalBuiltin,
-                            &isJSGlobalBuiltin)) {
+                            &isJSGlobalBuiltin) ||
+          !JS::LooselyEqual(cx, nextBuiltin, jsCallbacksBuiltin,
+                            &isJSCallbacksBuiltin)) {
         return false;
       }
 
       // Components may request the same builtin twice.
       if (isJSGlobalBuiltin) {
         this->componentBuiltins.jsGlobal = true;
+        continue;
+      }
+      if (isJSCallbacksBuiltin) {
+        this->componentBuiltins.jsCallbacks = true;
         continue;
       }
 

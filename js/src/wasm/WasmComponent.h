@@ -1516,6 +1516,15 @@ class ComponentInstance {
                                 const ComponentName& name,
                                 const ComponentExternDesc& desc,
                                 MutableHandleObject result);
+  // Reads the web preview 2 convention's `wasm:js/callbacks` instance, whose
+  // resource types are callbacks whose constructors construct the guest's
+  // exported resource type of the same name, and wrap its call method.
+  [[nodiscard]] bool readCallbacksImport(
+      JSContext* cx, const ComponentInstanceType& instanceType,
+      MutableHandleObject result);
+  // Sets the guest resource class that each callback constructor constructs,
+  // once the exports object is created.
+  void setCallbackImplClasses();
   // Gets what readImport read for an imported func, or an export alias of
   // one.
   [[nodiscard]] bool getImportedFunc(JSContext* cx,

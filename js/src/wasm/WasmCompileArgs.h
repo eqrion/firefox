@@ -101,6 +101,8 @@ struct BuiltinModuleIds {
 struct ComponentBuiltins {
   // `wasm:js/global` and its projections.
   bool jsGlobal = false;
+  // The web preview 2 convention of `wasm:js/callbacks`.
+  bool jsCallbacks = false;
 };
 
 // Describes per-compilation settings that are controlled by an options bag

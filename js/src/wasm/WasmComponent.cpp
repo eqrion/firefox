@@ -2140,15 +2140,21 @@ void ComponentHandleTable::remove(uint32_t index,
   return true;
 }
 
+// The specifier that a builtin is resolved from, which is an import's
+// external-id if it has one.
+static std::string_view BuiltinSpecifier(const ComponentName& name) {
+  mozilla::Span<const char> bytes =
+      name.externalID ? name.externalID->utf8Bytes() : name.name.utf8Bytes();
+  return std::string_view(bytes.data(), bytes.size());
+}
+
 // If `name` is the JS-API's `wasm:js/global` builtin or a projection of it,
 // and it is enabled, returns the projections: empty for `wasm:js/global`, and
 // `a/b` for `wasm:js/global/a/b`.
 static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
     const Component& component, const ComponentName& name) {
   static constexpr std::string_view JSGlobal = "wasm:js/global";
-  mozilla::Span<const char> bytes =
-      name.externalID ? name.externalID->utf8Bytes() : name.name.utf8Bytes();
-  std::string_view specifier(bytes.data(), bytes.size());
+  std::string_view specifier = BuiltinSpecifier(name);
   if (!component.builtins().jsGlobal || !specifier.starts_with(JSGlobal)) {
     return mozilla::Nothing();
   }
@@ -2196,6 +2202,16 @@ static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
   }
 }
 
+// Whether an import is the instance of the web preview 2 convention's
+// `wasm:js/callbacks`, and it is enabled.
+static bool IsJSCallbacksBuiltin(const Component& component,
+                                 const ComponentName& name,
+                                 const ComponentExternDesc& desc) {
+  return component.builtins().jsCallbacks &&
+         desc.sort() == ComponentSort::Instance &&
+         BuiltinSpecifier(name) == "wasm:js/callbacks";
+}
+
 // Whether reading the imports reads anything from the imports object.
 static bool NeedsImportsObject(const Component& component) {
   for (const ComponentImport& imp : component.imports()) {
@@ -2206,7 +2222,8 @@ static bool NeedsImportsObject(const Component& component) {
       }
       continue;
     }
-    if (JSGlobalBuiltinPath(component, imp.name()).isNothing()) {
+    if (JSGlobalBuiltinPath(component, imp.name()).isNothing() &&
+        !IsJSCallbacksBuiltin(component, imp.name(), desc)) {
       return true;
     }
   }
@@ -2479,6 +2496,257 @@ bool ComponentInstance::dropGuestResource(JSContext* cx,
   return true;
 }
 
+enum CallbackConstructorSlots {
+  // The JS-API's [[CallbackImplClass]], undefined until it is set after the
+  // exports object is created.
+  CallbackConstructorSlot_ImplClass,
+  // The prototype of the callbacks it constructs.
+  CallbackConstructorSlot_Prototype,
+};
+
+enum CallbackSlots {
+  CallbackSlot_Impl,
+  CallbackSlot_Func,
+};
+
+// A callback, which calls the call method of its impl.
+static bool CallCallback(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSFunction& callee = args.callee().as<JSFunction>();
+  RootedValue impl(cx, callee.getExtendedSlot(CallbackSlot_Impl));
+  RootedValue func(cx, callee.getExtendedSlot(CallbackSlot_Func));
+  InvokeArgs funcArgs(cx);
+  if (!FillArgumentsFromArraylike(cx, funcArgs, args)) {
+    return false;
+  }
+  return Call(cx, func, impl, funcArgs, args.rval());
+}
+
+// The [[Construct]] of a callback constructor, which constructs the guest's
+// impl and wraps its call method in a callback. Its [[Call]] throws.
+static bool CallbackConstructorConstruct(JSContext* cx, unsigned argc,
+                                         Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.isConstructing()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_CANT_CALL_CLASS_CONSTRUCTOR);
+    return false;
+  }
+  JSFunction& callee = args.callee().as<JSFunction>();
+  RootedValue implClass(
+      cx, callee.getExtendedSlot(CallbackConstructorSlot_ImplClass));
+  if (implClass.isUndefined()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_CALLBACK_TOO_EARLY);
+    return false;
+  }
+  RootedObject proto(
+      cx,
+      &callee.getExtendedSlot(CallbackConstructorSlot_Prototype).toObject());
+
+  ConstructArgs implArgs(cx);
+  if (!FillArgumentsFromArraylike(cx, implArgs, args)) {
+    return false;
+  }
+  RootedObject impl(cx);
+  if (!Construct(cx, implClass, implArgs, implClass, &impl)) {
+    return false;
+  }
+  RootedValue func(cx);
+  if (!GetProperty(cx, impl, impl, cx->names().call, &func)) {
+    return false;
+  }
+
+  JSFunction* callback = NewFunctionWithProto(
+      cx, CallCallback, 0, FunctionFlags::NATIVE_FUN, nullptr, nullptr, proto,
+      gc::AllocKind::FUNCTION_EXTENDED);
+  if (!callback) {
+    return false;
+  }
+  callback->initExtendedSlot(CallbackSlot_Impl, ObjectValue(*impl));
+  callback->initExtendedSlot(CallbackSlot_Func, func);
+  args.rval().setObject(*callback);
+  return true;
+}
+
+// Creates a callback constructor, whose callbacks are functions that pass the
+// brand check of the callback's resource type.
+static JSFunction* CreateCallbackConstructor(JSContext* cx,
+                                             Handle<JSAtom*> name) {
+  RootedFunction ctor(
+      cx, NewNativeConstructor(cx, CallbackConstructorConstruct, 1, name,
+                               gc::AllocKind::FUNCTION_EXTENDED));
+  if (!ctor) {
+    return nullptr;
+  }
+  RootedObject proto(cx, NewPlainObjectWithProto(
+                             cx, cx->global()->getFunctionPrototypeHandle()));
+  if (!proto) {
+    return nullptr;
+  }
+  RootedValue protoValue(cx, ObjectValue(*proto));
+  RootedValue ctorValue(cx, ObjectValue(*ctor));
+  if (!DefineDataProperty(cx, ctor, cx->names().prototype, protoValue,
+                          JSPROP_PERMANENT | JSPROP_READONLY) ||
+      !DefineDataProperty(cx, proto, cx->names().constructor, ctorValue, 0)) {
+    return nullptr;
+  }
+  ctor->initExtendedSlot(CallbackConstructorSlot_Prototype, protoValue);
+  return ctor;
+}
+
+static bool ReportCallbackError(JSContext* cx, unsigned errorNumber,
+                                mozilla::Span<const char> label) {
+  UniqueChars chars = DuplicateString(cx, label.data(), label.size());
+  if (chars) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr, errorNumber,
+                             chars.get());
+  }
+  return false;
+}
+
+// Finds the func export named `prefix`, `label` and `suffix` concatenated, if
+// there is one.
+[[nodiscard]] static bool FindFuncExport(JSContext* cx,
+                                         const Component& component,
+                                         std::string_view prefix,
+                                         mozilla::Span<const char> label,
+                                         std::string_view suffix,
+                                         const ComponentExport** result) {
+  mozilla::Vector<char, 64, SystemAllocPolicy> name;
+  if (!name.append(prefix.data(), prefix.size()) ||
+      !name.append(label.data(), label.size()) ||
+      !name.append(suffix.data(), suffix.size())) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  mozilla::Span<const char> nameSpan(name.begin(), name.length());
+  *result = nullptr;
+  if (component.hasExportWithName(nameSpan)) {
+    const ComponentExport& exp = component.getExportByName(nameSpan);
+    if (exp.externDesc().sort() == ComponentSort::Func) {
+      *result = &exp;
+    }
+  }
+  return true;
+}
+
+static bool TakesSingleU64(const ComponentFuncType& funcType) {
+  return funcType.paramTypes.length() == 1 &&
+         funcType.paramTypes[0].kind() == ComponentTypeKind::U64;
+}
+
+bool ComponentInstance::readCallbacksImport(
+    JSContext* cx, const ComponentInstanceType& instanceType,
+    MutableHandleObject result) {
+  ComponentImportScope scope(nullptr, /*resolveBuiltins=*/false);
+  Rooted<ArrayObject*> exports(cx, NewDenseEmptyArray(cx));
+  if (!exports) {
+    return false;
+  }
+  RootedObject value(cx);
+  for (const ComponentInstanceTypeExport& exp : instanceType.exports()) {
+    mozilla::Span<const char> label = exp.name.name.utf8Bytes();
+    value = nullptr;
+    if (exp.desc.sort() == ComponentSort::Type &&
+        exp.desc.asType().kind() == ComponentTypeKind::SubResource) {
+      ResourceTypeId resourceType =
+          component_->resourceTypeId(exp.desc.asType());
+      if (hostResourceCtor(resourceType)) {
+        return ReportCallbackError(cx, JSMSG_WASM_COMPONENT_NOT_A_CALLBACK,
+                                   label);
+      }
+      if (!scope.resourceTypes.emplaceBack(label, resourceType)) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+
+      // The guest must implement the callback.
+      const ComponentExport* ctor;
+      const ComponentExport* call;
+      if (!FindFuncExport(cx, *component_, "[constructor]", label, "", &ctor) ||
+          !FindFuncExport(cx, *component_, "[method]", label, ".call", &call)) {
+        return false;
+      }
+      if (!component_->hasExportWithName(label) ||
+          component_->getExportByName(label).externDesc().sort() !=
+              ComponentSort::Type ||
+          !component_->getExportByName(label)
+               .externDesc()
+               .asType()
+               .isAnyResource() ||
+          !ctor || !call) {
+        return ReportCallbackError(cx, JSMSG_WASM_COMPONENT_NO_CALLBACK_IMPL,
+                                   label);
+      }
+
+      Rooted<JSAtom*> jsName(cx,
+                             ComponentJSName(cx, exp.name, /*isType=*/true));
+      if (!jsName) {
+        return false;
+      }
+      JSFunction* callbackCtor = CreateCallbackConstructor(cx, jsName);
+      if (!callbackCtor) {
+        return false;
+      }
+      hostResourceCtors_[resourceType.index()] = callbackCtor;
+    } else if (exp.desc.sort() == ComponentSort::Func &&
+               exp.name.annotations.contains(
+                   ComponentNameAnnotation::Constructor)) {
+      mozilla::Span<const char> resourceLabel = exp.name.resourceName();
+      ResourceTypeId resourceType = scope.resourceType(resourceLabel);
+      const ComponentExport* guestCtor;
+      if (!FindFuncExport(cx, *component_, "[constructor]", resourceLabel, "",
+                          &guestCtor)) {
+        return false;
+      }
+      MOZ_ASSERT(guestCtor, "checked for the callback's resource type");
+      if (!TakesSingleU64(exp.desc.asFunc().asFunc()) ||
+          !TakesSingleU64(guestCtor->externDesc().asFunc().asFunc())) {
+        return ReportCallbackError(
+            cx, JSMSG_WASM_COMPONENT_BAD_CALLBACK_CONSTRUCTOR, resourceLabel);
+      }
+      RootedObject callbackCtor(cx, hostResourceCtor(resourceType));
+      value = WrapCallable(cx, ConstructWithArgs, callbackCtor);
+      if (!value) {
+        return false;
+      }
+    } else {
+      return ReportCallbackError(cx, JSMSG_WASM_COMPONENT_NOT_A_CALLBACK,
+                                 label);
+    }
+    if (!NewbornArrayPush(cx, exports, ObjectOrNullValue(value))) {
+      return false;
+    }
+  }
+  result.set(exports);
+  return true;
+}
+
+void ComponentInstance::setCallbackImplClasses() {
+  for (const ComponentImport& imp : component_->imports()) {
+    if (!IsJSCallbacksBuiltin(*component_, imp.name(), imp.externDesc())) {
+      continue;
+    }
+    for (const ComponentInstanceTypeExport& exp :
+         imp.externDesc().asInstance().asInstance().exports()) {
+      if (exp.desc.sort() != ComponentSort::Type) {
+        continue;
+      }
+      JSFunction& callbackCtor =
+          hostResourceCtor(component_->resourceTypeId(exp.desc.asType()))
+              ->as<JSFunction>();
+      ResourceTypeId implType = component_->resourceTypeId(
+          component_->getExportByName(exp.name.name.utf8Bytes())
+              .externDesc()
+              .asType());
+      callbackCtor.setExtendedSlot(
+          CallbackConstructorSlot_ImplClass,
+          ObjectValue(*guestResourceClass(implType).classObj));
+    }
+  }
+}
+
 bool ComponentInstance::readImports(JSContext* cx,
                                     ComponentInstantiation& instantiation,
                                     HandleObject importObj) {
@@ -2520,6 +2788,10 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
 
   ComponentNameAnnotations annots = name.annotations;
   result.set(nullptr);
+
+  if (scope.resolveBuiltins && IsJSCallbacksBuiltin(*component_, name, desc)) {
+    return readCallbacksImport(cx, desc.asInstance().asInstance(), result);
+  }
 
   // Type imports are only read if they declare a new resource type, which is
   // read from a constructor.
@@ -3109,6 +3381,7 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
   if (!createExportsObject(cx, instantiation, exportsObj)) {
     return false;
   }
+  setCallbackImplClasses();
   return RunInitExport(cx, exportsObj);
 }
 

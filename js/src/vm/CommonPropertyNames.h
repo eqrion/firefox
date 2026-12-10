@@ -271,6 +271,7 @@
   MACRO_(IteratorNext, "IteratorNext")                                         \
   MACRO_(join, "join")                                                         \
   MACRO2(js, "js")                                                             \
+  MACRO_(jsCallbacksBuiltin, "js/callbacks")                                   \
   MACRO_(jsGlobalBuiltin, "js/global")                                         \
   MACRO_(jsTag, "JSTag")                                                       \
   MACRO_(jsStringModule, "js-string")                                          \
