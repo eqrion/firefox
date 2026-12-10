@@ -1832,15 +1832,19 @@ bool LiftLowerBuilder::emitToComponentValue(const ComponentType& type,
       return emitToComponentValueVariant(type, jsValue, loc,
                                          /*parentIsOption=*/parentIsOption);
     case ComponentTypeKind::Own:
-    case ComponentTypeKind::Borrow:
+    case ComponentTypeKind::Borrow: {
+      RuntimeResourceTypeIndex rt =
+          component_.runtimeResourceTypeIndexForHandle(type);
       selfGet();
       localGet(jsValue);
-      i32Const(
-          int32_t(component_.runtimeResourceTypeIndexForHandle(type).index));
+      i32Const(int32_t(rt.index));
       i32Const(kind == ComponentTypeKind::Borrow);
-      callBuiltin(Id::ComponentJSValueToResource);
+      callBuiltin(component_.isGuestResourceType(rt)
+                      ? Id::ComponentJSValueToGuestResource
+                      : Id::ComponentJSValueToHostResource);
       emitSetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
       return true;
+    }
     case ComponentTypeKind::S8:
     case ComponentTypeKind::U8:
     case ComponentTypeKind::S16:
@@ -1907,14 +1911,23 @@ bool LiftLowerBuilder::emitToJSValue(const ComponentType& type,
     case ComponentTypeKind::Result:
       return emitToJSValueVariant(type, loc, /*parentIsOption=*/parentIsOption);
     case ComponentTypeKind::Own:
-    case ComponentTypeKind::Borrow:
+    case ComponentTypeKind::Borrow: {
+      RuntimeResourceTypeIndex rt =
+          component_.runtimeResourceTypeIndexForHandle(type);
       selfGet();
       emitGetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
-      i32Const(
-          int32_t(component_.runtimeResourceTypeIndexForHandle(type).index));
-      i32Const(kind == ComponentTypeKind::Borrow);
-      callBuiltin(Id::ComponentResourceToJSValue);
+      i32Const(int32_t(rt.index));
+      if (component_.isGuestResourceType(rt)) {
+        // Imports can't refer to resource types defined by the component, and
+        // results can't contain borrows, so only an own can be of one.
+        MOZ_RELEASE_ASSERT(kind == ComponentTypeKind::Own);
+        callBuiltin(Id::ComponentGuestResourceToJSValue);
+      } else {
+        i32Const(kind == ComponentTypeKind::Borrow);
+        callBuiltin(Id::ComponentHostResourceToJSValue);
+      }
       return true;
+    }
     case ComponentTypeKind::S8:
     case ComponentTypeKind::U8:
     case ComponentTypeKind::S16:
@@ -2895,7 +2908,8 @@ bool LiftLowerBuilder::emitPayloadToJSValue(const ComponentType& caseType,
 enum LiftedFunctionSlots {
   LiftedFunctionSlot_Adapter,
   LiftedFunctionSlot_Instance,
-  LiftedFunctionSlot_NumParams,
+  // Whether the function takes its first parameter as its receiver.
+  LiftedFunctionSlot_IsMethod,
 };
 
 static bool IsPendingTrap(JSContext* cx) {
@@ -2929,8 +2943,8 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   JSFunction& callee = args.callee().as<JSFunction>();
 
-  uint32_t numParams =
-      callee.getExtendedSlot(LiftedFunctionSlot_NumParams).toInt32();
+  bool isMethod =
+      callee.getExtendedSlot(LiftedFunctionSlot_IsMethod).toBoolean();
 
   ComponentInstance& instance =
       callee.getExtendedSlot(LiftedFunctionSlot_Instance)
@@ -2943,12 +2957,16 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   RootedValue adapter(cx, callee.getExtendedSlot(LiftedFunctionSlot_Adapter));
+  uint32_t numParams = adapter.toObject().as<JSFunction>().nargs();
   InvokeArgs adapterArgs(cx);
   if (!adapterArgs.init(cx, numParams)) {
     return false;
   }
-  for (uint32_t i = 0; i < numParams; i++) {
-    adapterArgs[i].set(args.get(i));
+  if (isMethod) {
+    adapterArgs[0].set(args.thisv());
+  }
+  for (uint32_t i = isMethod; i < numParams; i++) {
+    adapterArgs[i].set(args.get(i - isMethod));
   }
 
   // If the call fails after control flow enters the component, the instance
@@ -2993,7 +3011,7 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
 bool wasm::CreateLiftedFunction(
     JSContext* cx, Handle<WasmComponentInstanceObject*> instanceObj,
     const ComponentLiftedFuncDesc& liftedFunc, HandleFunction callee,
-    const ComponentCanonOptValues& opts, Handle<JSAtom*> name,
+    const ComponentCanonOptValues& opts, Handle<JSAtom*> name, bool isMethod,
     MutableHandleFunction result) {
   const ComponentFuncType& funcType = liftedFunc.funcTypeDef().asFunc();
   ValTypeVector params, results;
@@ -3021,7 +3039,8 @@ bool wasm::CreateLiftedFunction(
   // Wrap the adapter function in a JSNative `LiftedFunction`. See the function
   // for details on why we can't just use the adapter function yet.
   uint32_t numParams = funcType.paramTypes.length();
-  result.set(NewNativeFunction(cx, LiftedFunction, numParams, name,
+  MOZ_ASSERT_IF(isMethod, numParams > 0);
+  result.set(NewNativeFunction(cx, LiftedFunction, numParams - isMethod, name,
                                gc::AllocKind::FUNCTION_EXTENDED));
   if (!result) {
     return false;
@@ -3029,8 +3048,7 @@ bool wasm::CreateLiftedFunction(
   result->initExtendedSlot(LiftedFunctionSlot_Adapter, ObjectValue(*adapter));
   result->initExtendedSlot(LiftedFunctionSlot_Instance,
                            ObjectValue(*instanceObj));
-  result->initExtendedSlot(LiftedFunctionSlot_NumParams,
-                           Int32Value(int32_t(numParams)));
+  result->initExtendedSlot(LiftedFunctionSlot_IsMethod, BooleanValue(isMethod));
   return true;
 }
 

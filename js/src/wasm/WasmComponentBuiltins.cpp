@@ -941,31 +941,26 @@ int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
   return result;
 }
 
-int32_t wasm::ComponentJSValueToResource(Instance* instance, void* selfRef,
-                                         void* valueRef, int32_t rtIndex,
-                                         int32_t borrow) {
-  MOZ_ASSERT(SASigComponentJSValueToResource.failureMode ==
+int32_t wasm::ComponentJSValueToHostResource(Instance* instance, void* selfRef,
+                                             void* valueRef, int32_t rtIndex,
+                                             int32_t borrow) {
+  MOZ_ASSERT(SASigComponentJSValueToHostResource.failureMode ==
              FailureMode::FailOnNegI32);
   JSContext* cx = instance->cx();
   RootedValue value(cx, AnyRef::fromCompiledCode(valueRef).toJSValue());
   ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
   RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
 
-  RootedObject ctor(cx, componentInstance.hostResourceCtor(rt));
-  if (!ctor) {
-    JS_ReportErrorASCII(cx, "guest resources are not supported yet");
-    return -1;
-  }
-
   // Perform the "brand check" for this imported resource type. Currently just
   // an 'instanceof' check.
+  RootedObject ctor(cx, componentInstance.hostResourceCtor(rt));
   bool isInstance;
   if (!InstanceofOperator(cx, ctor, value, &isInstance)) {
     return -1;
   }
   if (!isInstance) {
-    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                             JSMSG_WASM_COMPONENT_BAD_RESOURCE);
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_BAD_RESOURCE);
     return -1;
   }
 
@@ -994,32 +989,109 @@ int32_t wasm::ComponentJSValueToResource(Instance* instance, void* selfRef,
   return int32_t(index);
 }
 
-void* wasm::ComponentResourceToJSValue(Instance* instance, void* selfRef,
-                                       int32_t handleIndex, int32_t rtIndex,
-                                       int32_t borrow) {
-  MOZ_ASSERT(SASigComponentResourceToJSValue.failureMode ==
+int32_t wasm::ComponentJSValueToGuestResource(Instance* instance, void* selfRef,
+                                              void* valueRef, int32_t rtIndex,
+                                              int32_t borrow) {
+  MOZ_ASSERT(SASigComponentJSValueToGuestResource.failureMode ==
+             FailureMode::FailOnInstanceFlag);
+  JSContext* cx = instance->cx();
+  RootedValue value(cx, AnyRef::fromCompiledCode(valueRef).toJSValue());
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
+
+  // Check that this is an instance of the guest resource class.
+  Rooted<WasmComponentResourceObject*> resource(cx);
+  if (value.isObject() && value.toObject().is<WasmComponentResourceObject>()) {
+    resource = &value.toObject().as<WasmComponentResourceObject>();
+  }
+  if (!resource || &resource->resourceClass() !=
+                       componentInstance.guestResourceClass(rt).classObj) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_BAD_RESOURCE);
+    return instance->failBuiltin<int32_t>();
+  }
+
+  // Check if the object has been detached.
+  if (!resource->hasRep()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_RESOURCE_DETACHED);
+    return instance->failBuiltin<int32_t>();
+  }
+
+  // Borrows return the rep, and mark the object as lent out for the duration
+  // of the call.
+  if (borrow) {
+    MOZ_ASSERT(componentInstance.callScopeDepth() > 0);
+    if (!componentInstance.currentCallScope().lentObjects.append(resource)) {
+      ReportOutOfMemory(cx);
+      return instance->failBuiltin<int32_t>();
+    }
+    resource->setLendCount(resource->lendCount() + 1);
+    return resource->rep();
+  }
+  // Otherwise this is an own and we're transferring the rep into the handle
+  // table.
+
+  // Check if the resource has been lent out and can't be transferred.
+  if (resource->lendCount() != 0) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_WASM_COMPONENT_RESOURCE_LENT);
+    return instance->failBuiltin<int32_t>();
+  }
+
+  // Transfer the rep from the object to a new handle.
+  ComponentResourceHandle handle;
+  handle.rt.emplace(rt);
+  handle.own = true;
+  handle.rep = resource->rep();
+  uint32_t index = AddResourceHandle(cx, componentInstance, std::move(handle));
+  if (!index) {
+    return instance->failBuiltin<int32_t>();
+  }
+  componentInstance.detachGuestResource(rt, resource);
+
+  // TODO(wasm-cm): re-evaluate whether lift call entered guest is worthwhile.
+  componentInstance.setLiftCallEnteredGuest(true);
+  return int32_t(index);
+}
+
+// Gets the handle at `index` for transferring its ownership to JS, trapping if
+// it's lent out or a borrow.
+static ComponentResourceHandle* GetTransferableResourceHandle(
+    JSContext* cx, ComponentInstance& instance, int32_t index,
+    RuntimeResourceTypeIndex rt) {
+  ComponentResourceHandle* handle = GetResourceHandle(cx, instance, index, rt);
+  if (!handle) {
+    return nullptr;
+  }
+  if (handle->numLends != 0) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_HANDLE_LENT);
+    return nullptr;
+  }
+  if (!handle->own) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_NOT_OWNED);
+    return nullptr;
+  }
+  return handle;
+}
+
+void* wasm::ComponentHostResourceToJSValue(Instance* instance, void* selfRef,
+                                           int32_t handleIndex, int32_t rtIndex,
+                                           int32_t borrow) {
+  MOZ_ASSERT(SASigComponentHostResourceToJSValue.failureMode ==
              FailureMode::FailOnInvalidRef);
   JSContext* cx = instance->cx();
   ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
   RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
 
-  // Skip guest resources for now.
-  if (!componentInstance.hostResourceCtor(rt)) {
-    JS_ReportErrorASCII(cx, "guest resources are not supported yet");
-    return AnyRef::invalid().forCompiledCode();
-  }
-
-  // Get the handle entry in the table.
-  ComponentResourceHandle* handle =
-      GetResourceHandle(cx, componentInstance, handleIndex, rt);
-  if (!handle) {
-    return AnyRef::invalid().forCompiledCode();
-  }
-
-  RootedValue value(cx, handle->hostValue);
-
   // Handle lending a handle to JS.
   if (borrow) {
+    ComponentResourceHandle* handle =
+        GetResourceHandle(cx, componentInstance, handleIndex, rt);
+    if (!handle) {
+      return AnyRef::invalid().forCompiledCode();
+    }
+
     MOZ_ASSERT(componentInstance.callScopeDepth() > 0);
     ComponentCallScope& scope = componentInstance.currentCallScope();
 
@@ -1033,25 +1105,45 @@ void* wasm::ComponentResourceToJSValue(Instance* instance, void* selfRef,
     }
     handle->numLends++;
 
+    RootedValue value(cx, handle->hostValue);
     return AnyRef::fromJSValueOrInvalid(cx, value).forCompiledCode();
   }
-  // Otherwise we're transferring ownership to JS.
 
-  // We cannot transfer ownership if we are already lending this handle.
-  if (handle->numLends != 0) {
-    ReportTrapError(cx, JSMSG_WASM_COMPONENT_HANDLE_LENT);
+  // Otherwise we're transferring ownership to JS. Remove our handle and return
+  // the handle's JS value.
+  ComponentResourceHandle* handle =
+      GetTransferableResourceHandle(cx, componentInstance, handleIndex, rt);
+  if (!handle) {
     return AnyRef::invalid().forCompiledCode();
   }
-
-  // We cannot transfer ownership if we don't own it.
-  if (!handle->own) {
-    ReportTrapError(cx, JSMSG_WASM_COMPONENT_NOT_OWNED);
-    return AnyRef::invalid().forCompiledCode();
-  }
-
-  // Remove our handle and return the handle's JS value.
+  RootedValue value(cx, handle->hostValue);
   componentInstance.handles().remove(uint32_t(handleIndex));
   return AnyRef::fromJSValueOrInvalid(cx, value).forCompiledCode();
+}
+
+void* wasm::ComponentGuestResourceToJSValue(Instance* instance, void* selfRef,
+                                            int32_t handleIndex,
+                                            int32_t rtIndex) {
+  MOZ_ASSERT(SASigComponentGuestResourceToJSValue.failureMode ==
+             FailureMode::FailOnInvalidRef);
+  JSContext* cx = instance->cx();
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
+
+  ComponentResourceHandle* handle =
+      GetTransferableResourceHandle(cx, componentInstance, handleIndex, rt);
+  if (!handle) {
+    return AnyRef::invalid().forCompiledCode();
+  }
+
+  // Transfer the rep from the handle to a guest resource object.
+  int32_t rep = handle->rep;
+  componentInstance.handles().remove(uint32_t(handleIndex));
+  JSObject* resource = componentInstance.createGuestResource(cx, rt, rep);
+  if (!resource) {
+    return AnyRef::invalid().forCompiledCode();
+  }
+  return AnyRef::fromJSObject(*resource).forCompiledCode();
 }
 
 int32_t wasm::ComponentPushCallScope(Instance* instance, void* selfRef) {

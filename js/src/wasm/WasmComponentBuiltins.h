@@ -189,16 +189,24 @@ int32_t ComponentResourceRep(Instance* instance, void* selfRef,
 int64_t ComponentResourceDrop(Instance* instance, void* selfRef,
                               int32_t handleIndex, int32_t rtIndex);
 
-// ToComponentValue for an own or borrow, which brand checks the value, adds it
-// to the handle table and returns its index.
-int32_t ComponentJSValueToResource(Instance* instance, void* selfRef,
-                                   void* valueRef, int32_t rtIndex,
-                                   int32_t borrow);
-// ToJSValue for an own or borrow. An own is removed from the table, and a
-// borrow is lent to the current call.
-void* ComponentResourceToJSValue(Instance* instance, void* selfRef,
-                                 int32_t handleIndex, int32_t rtIndex,
-                                 int32_t borrow);
+// ToComponentValue for an own or borrow of an imported resource type, which
+// brand checks the value, adds it to the handle table and returns its index.
+int32_t ComponentJSValueToHostResource(Instance* instance, void* selfRef,
+                                       void* valueRef, int32_t rtIndex,
+                                       int32_t borrow);
+// ToComponentValue for an own or borrow of a resource type defined by the
+// component.
+int32_t ComponentJSValueToGuestResource(Instance* instance, void* selfRef,
+                                        void* valueRef, int32_t rtIndex,
+                                        int32_t borrow);
+// ToJSValue for an own or borrow of an imported resource type. An own is
+// removed from the table, and a borrow is lent to the current call.
+void* ComponentHostResourceToJSValue(Instance* instance, void* selfRef,
+                                     int32_t handleIndex, int32_t rtIndex,
+                                     int32_t borrow);
+// ToJSValue for an own of a resource type defined by the component.
+void* ComponentGuestResourceToJSValue(Instance* instance, void* selfRef,
+                                      int32_t handleIndex, int32_t rtIndex);
 
 // Begins and ends a call to a lowered function has borrow params.
 int32_t ComponentPushCallScope(Instance* instance, void* selfRef);

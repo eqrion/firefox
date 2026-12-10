@@ -1035,6 +1035,13 @@ class ComponentExport {
 struct RuntimeResourceTypeIndexTag;
 using RuntimeResourceTypeIndex = TypedIndex<RuntimeResourceTypeIndexTag>;
 
+// A map from import/export name to runtime resource type index. Used during
+// instantiation to associate a resource type import/export named `R` with
+// funcs named `[constructor]R.foo`, `[method]R.foo` or `[static]R.foo`.
+using ResourceTypeMap =
+    mozilla::HashMap<mozilla::Span<const char>, RuntimeResourceTypeIndex,
+                     NameHasher, SystemAllocPolicy>;
+
 // TODO(wasm-cm): This type is enormous, but a lot of the storage is due to
 // containers like HashMap and Vector that aren't actually required once the
 // component is built and validated. It would probably be smart to split this
@@ -1206,6 +1213,11 @@ class Component : public JS::WasmComponent {
       const ComponentType& type) const;
   RuntimeResourceTypeIndex runtimeResourceTypeIndexForHandle(
       const ComponentType& type) const;
+  // Whether a resource type is defined by the component, and not imported.
+  bool isGuestResourceType(RuntimeResourceTypeIndex rt) const {
+    return runtimeResourceTypes_[rt.index].kind() ==
+           ComponentTypeKind::Resource;
+  }
 
   // TODO(wasm-cm): Functions for components
 
@@ -1335,6 +1347,7 @@ using SharedComponent = RefPtr<const Component>;
 struct ComponentCanonOptValues;
 
 using LentHandleVector = mozilla::Vector<uint32_t, 0, SystemAllocPolicy>;
+using LentObjectVector = GCVector<HeapPtr<JSObject*>, 0, SystemAllocPolicy>;
 
 // The borrowed handles of a call into or out of a component. This is the
 // spec 'borrow_scope'.
@@ -1344,15 +1357,36 @@ using LentHandleVector = mozilla::Vector<uint32_t, 0, SystemAllocPolicy>;
 // decrements the 'numBorrows'. Upon return, the function checks that all were
 // dropped.
 //
-// A call out of a component tracks the 'lentHandles' it gave. It must not
-// drop any of these handle until the call is finished.
+// A call out of a component tracks the 'lentHandles' and 'lentObjects' it
+// gave. It must not drop any of these handle until the call is finished.
 struct ComponentCallScope {
   // The number of borrowed handles that a call into the instance has given it,
   // and that it hasn't dropped yet.
   uint32_t numBorrows = 0;
-
   // The handles that a component has lent to a call out of it.
   LentHandleVector lentHandles;
+  // The guest resource objects that a component has lent to a call out of it.
+  LentObjectVector lentObjects;
+
+  void trace(JSTracer* trc) { lentObjects.trace(trc); }
+};
+
+// A resource type defined in a component and exported to JS gets a
+// 'guest resource class'. This struct records the key pieces of that class.
+struct ComponentGuestResourceClass {
+  // The JS class constructor function.
+  HeapPtr<JSObject*> classObj;
+  // The prototype object where methods are installed.
+  HeapPtr<JSObject*> prototype;
+  // The lifted [constructor] export that the JS constructor function invokes,
+  // or null. `classObj` invokes this.
+  HeapPtr<JSObject*> ctorFunc;
+  // The resource type's core wasm destructor function, or null.
+  HeapPtr<JSObject*> dtorFunc;
+  // The FinalizationRegistry where guest resource objects are registered.
+  HeapPtr<JSObject*> registry;
+
+  void trace(JSTracer* trc);
 };
 
 // A handle in a component instance's handle table.
@@ -1498,6 +1532,12 @@ class ComponentInstance {
       GCVector<HeapPtr<JSObject*>, 0, SystemAllocPolicy>;
   HostResourceCtorVector hostResourceCtors_;
 
+  // The guest resource class record for each defined resource type in this
+  // component. Indexed by RuntimeResourceTypeIndex.
+  using GuestResourceClassVector =
+      GCVector<ComponentGuestResourceClass, 0, SystemAllocPolicy>;
+  GuestResourceClassVector guestResourceClasses_;
+
   // Only WasmComponentInstanceObject can call the private trace function.
   friend class js::WasmComponentInstanceObject;
   void tracePrivate(JSTracer* trc);
@@ -1507,10 +1547,6 @@ class ComponentInstance {
   // scope so that we can lookup [method]/[constructor]/etc from the
   // constructor object.
   struct ImportScope {
-    using ResourceTypeMap =
-        mozilla::HashMap<mozilla::Span<const char>, RuntimeResourceTypeIndex,
-                         NameHasher, SystemAllocPolicy>;
-
     // The object that imports are read from. May be null if an imports object
     // is not needed.
     HandleObject object;
@@ -1590,12 +1626,26 @@ class ComponentInstance {
       const ComponentInlineExports& inlineExports,
       MutableHandleObject exportsObj);
 
-  // Create a lifted function for a component func defined in this component.
+  // Create a lifted function for a component func defined in this component,
+  // which takes its first parameter as its receiver if `isMethod`.
   [[nodiscard]] bool createLiftedFunction(JSContext* cx,
                                           ComponentInstantiation& instantiation,
                                           uint32_t funcIndex,
-                                          Handle<JSAtom*> name,
+                                          Handle<JSAtom*> name, bool isMethod,
                                           MutableHandleFunction result);
+  // Create the guest resource classes for defined resource types.
+  [[nodiscard]] bool createGuestResourceClasses(
+      JSContext* cx, ComponentInstantiation& instantiation);
+  // Create the guest resource class for an exported resource type, without any
+  // of its members.
+  [[nodiscard]] bool createGuestResourceClass(
+      JSContext* cx, ComponentInstantiation& instantiation,
+      const ComponentExport& exp, RuntimeResourceTypeIndex rt);
+  // Add an exported [constructor], [method] or [static] function to the guest
+  // resource class it belongs to.
+  [[nodiscard]] bool addGuestResourceMember(
+      JSContext* cx, ComponentInstantiation& instantiation,
+      const ComponentExport& exp, RuntimeResourceTypeIndex rt);
   // Create the exports object for this component.
   [[nodiscard]] bool createExportsObject(JSContext* cx,
                                          ComponentInstantiation& instantiation,
@@ -1638,6 +1688,26 @@ class ComponentInstance {
   JSObject* hostResourceCtor(RuntimeResourceTypeIndex rt) const {
     return hostResourceCtors_[rt.index];
   }
+
+  const ComponentGuestResourceClass& guestResourceClass(
+      RuntimeResourceTypeIndex rt) const {
+    return guestResourceClasses_[rt.index];
+  }
+
+  // Creates a guest resource object owning `rep`, that is dropped once it is
+  // unreachable.
+  WasmComponentResourceObject* createGuestResource(JSContext* cx,
+                                                   RuntimeResourceTypeIndex rt,
+                                                   int32_t rep);
+  // Detach an owned guest resource object when the rep is transferred. The
+  // dtor is not called.
+  void detachGuestResource(RuntimeResourceTypeIndex rt,
+                           Handle<WasmComponentResourceObject*> resource);
+  // Drop an owned guest resource object when the object is finalized. The
+  // dtor is called.
+  [[nodiscard]] bool dropGuestResource(JSContext* cx,
+                                       RuntimeResourceTypeIndex rt,
+                                       int32_t rep);
 
   size_t callScopeDepth() const { return callScopes_.length(); }
   ComponentCallScope& callScope(size_t index) { return callScopes_[index]; }
