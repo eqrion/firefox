@@ -237,6 +237,9 @@ class ComponentType {
   const ComponentResourceType& asResource() const;
   const ComponentInstanceType& asInstance() const;
 
+  // Whether a value of this type can contain a borrow.
+  bool containsBorrow() const;
+
   // Whether the type is any kind of resource type (defined or `(sub resource)`)
   bool isAnyResource() const {
     return kind_ == ComponentTypeKind::Resource ||
@@ -463,6 +466,8 @@ class ComponentExternDesc {
 
   bool isValid() const { return sort_ != ComponentSort::Invalid; }
   ComponentSort sort() const { return sort_; }
+  // The type of the item, which is invalid for a core module.
+  const ComponentType& componentType() const { return type_; }
   ComponentType asFunc() const {
     MOZ_RELEASE_ASSERT(sort() == ComponentSort::Func);
     return type_;
@@ -525,14 +530,23 @@ using ComponentTypeSchema =
                      ComponentResultType, ComponentFuncType,
                      ComponentResourceType, ComponentInstanceType>;
 
+// Flags computed once for a ComponentTypeDef.
+struct ComponentTypeDefFlags {
+  ComponentTypeDefFlags(const ComponentTypeSchema& schema);
+
+  // Whether a value of the type can contain a borrow.
+  bool containsBorrow = false;
+};
+
 class ComponentTypeDef : public AtomicRefCounted<ComponentTypeDef> {
   ComponentTypeSchema schema_;
+  ComponentTypeDefFlags flags_;
 
  public:
-  explicit ComponentTypeDef(ComponentTypeSchema&& schema)
-      : schema_(std::move(schema)) {}
+  explicit ComponentTypeDef(ComponentTypeSchema&& schema);
 
   const ComponentTypeSchema& schema() const { return schema_; }
+  const ComponentTypeDefFlags flags() const { return flags_; }
 
   // Checks two typedefs for structural equality. Note that this is NOT the same
   // as comparing two types for equality, because a) not all types even have

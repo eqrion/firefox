@@ -435,6 +435,63 @@ bool ComponentType::func(ComponentFuncType&& inner, ComponentType* type) {
   return true;
 }
 
+bool ComponentType::containsBorrow() const {
+  return kind_ == ComponentTypeKind::Borrow ||
+         (typeDef_ && typeDef_->flags().containsBorrow);
+}
+
+// Whether `predicate` is true for any of the types that `schema` directly
+// refers to.
+template <typename Pred>
+static bool AnyReferencedTypeMatches(const ComponentTypeSchema& schema,
+                                     Pred predicate) {
+  auto maybePred = [&](const mozilla::Maybe<ComponentType>& type) {
+    return type && predicate(*type);
+  };
+  return schema.match(
+      [](const mozilla::Nothing&) { return false; },
+      [&](const ComponentType& type) { return predicate(type); },
+      [&](const ComponentRecordFieldVector& fields) {
+        return std::any_of(fields.begin(), fields.end(),
+                           [&](const ComponentRecordField& field) {
+                             return predicate(field.type);
+                           });
+      },
+      [&](const ComponentVariantCaseVector& cases) {
+        return std::any_of(
+            cases.begin(), cases.end(),
+            [&](const ComponentVariantCase& c) { return maybePred(c.type); });
+      },
+      [&](const ComponentTypeVector& types) {
+        return std::any_of(types.begin(), types.end(), predicate);
+      },
+      [](const CacheableNameVector&) { return false; },
+      [&](const ComponentResultType& result) {
+        return maybePred(result.type) || maybePred(result.errorType);
+      },
+      [&](const ComponentFuncType& func) {
+        return std::any_of(func.paramTypes.begin(), func.paramTypes.end(),
+                           predicate) ||
+               maybePred(func.resultType);
+      },
+      [](const ComponentResourceType&) { return false; },
+      [&](const ComponentInstanceType& instance) {
+        return std::any_of(instance.exports().begin(), instance.exports().end(),
+                           [&](const ComponentInstanceTypeExport& exp) {
+                             return predicate(exp.desc.componentType());
+                           });
+      });
+}
+
+ComponentTypeDefFlags::ComponentTypeDefFlags(
+    const ComponentTypeSchema& schema) {
+  containsBorrow = AnyReferencedTypeMatches(
+      schema, [](const ComponentType& type) { return type.containsBorrow(); });
+}
+
+ComponentTypeDef::ComponentTypeDef(ComponentTypeSchema&& schema)
+    : schema_(std::move(schema)), flags_(schema_) {}
+
 bool ComponentType::resource(ComponentResourceType&& inner,
                              ComponentType* type) {
   ComponentTypeDef* def =
