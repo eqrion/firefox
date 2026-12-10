@@ -960,28 +960,6 @@ int32_t wasm::ComponentResourceRep(Instance* instance, void* selfRef,
   return int32_t(h->rep);
 }
 
-// Calls the disposer of an imported resource type, if any, for a dropped own
-// handle. Dropping is infallible, so an exception thrown by the disposer traps.
-static bool CallHostResourceDisposer(JSContext* cx,
-                                     const ComponentInstance& instance,
-                                     ResourceTypeId resourceType,
-                                     HandleValue value) {
-  RootedValue disposer(
-      cx, ObjectOrNullValue(instance.hostResourceDisposer(resourceType)));
-  if (disposer.isNull()) {
-    return true;
-  }
-  RootedValue rval(cx);
-  if (Call(cx, disposer, value, &rval)) {
-    return true;
-  }
-  if (cx->isExceptionPending()) {
-    cx->clearPendingException();
-    ReportTrapError(cx, JSMSG_WASM_COMPONENT_DISPOSE_EXCEPTION);
-  }
-  return false;
-}
-
 int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
                                     int32_t handle, int32_t resourceType) {
   MOZ_ASSERT(SASigComponentResourceDrop.failureMode ==
@@ -1009,10 +987,6 @@ int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
     return -1;
   }
   if (componentInstance.hostResourceCtor(id)) {
-    RootedValue value(cx, removed.hostValue);
-    if (!CallHostResourceDisposer(cx, componentInstance, id, value)) {
-      return instance->failBuiltin<int64_t>();
-    }
     return -1;
   }
   return int64_t(uint32_t(removed.rep));

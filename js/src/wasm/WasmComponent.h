@@ -1462,10 +1462,6 @@ class ComponentInstance {
   // correspond 1:1 with Component::resourceTypes(), and are null for resource
   // types defined by the component.
   ObjectVector hostResourceCtors_;
-  // The %Symbol.dispose% method of each imported resource type's prototype,
-  // called when an own handle of the resource type is dropped, or null if it
-  // has none.
-  ObjectVector hostResourceDisposers_;
   // Indices correspond 1:1 with Component::resourceTypes().
   GCVector<ComponentGuestResourceClass, 0, SystemAllocPolicy>
       guestResourceClasses_;
@@ -1584,9 +1580,6 @@ class ComponentInstance {
   // defined by the component.
   JSObject* hostResourceCtor(ResourceTypeId resourceType) const {
     return hostResourceCtors_[resourceType.index()];
-  }
-  JSObject* hostResourceDisposer(ResourceTypeId resourceType) const {
-    return hostResourceDisposers_[resourceType.index()];
   }
 
   const ComponentGuestResourceClass& guestResourceClass(

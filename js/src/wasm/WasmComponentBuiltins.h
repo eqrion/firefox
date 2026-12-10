@@ -190,10 +190,8 @@ void* ComponentStringToJSString(Instance* instance, int32_t ptr,
 // resource type with ResourceTypeId `resourceType`. `selfRef` is the
 // WasmComponentInstanceObject. ComponentResourceRep returns the rep.
 // ComponentResourceDrop returns the zero-extended rep if the resource's
-// destructor, if any, should be called with it, and -1 otherwise. Dropping an
-// own handle of an imported resource type calls the Symbol.dispose of its
-// constructor's prototype. These trap where the canonical ABI does, and
-// ComponentResourceDrop also traps if Symbol.dispose throws.
+// destructor, if any, should be called with it, and -1 otherwise. These trap
+// where the canonical ABI does.
 int32_t ComponentResourceNew(Instance* instance, void* selfRef, int32_t rep,
                              int32_t resourceType);
 int32_t ComponentResourceRep(Instance* instance, void* selfRef, int32_t handle,

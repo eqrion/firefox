@@ -156,7 +156,7 @@ function members(R, imports = { R }) {
 }
 
 // Members are read with Get at instantiation, from R.prototype and R in
-// declaration order after Symbol.dispose, and never from the imports object.
+// declaration order, and never from the imports object.
 // Later replacements are ignored.
 {
   const log = [];
@@ -183,8 +183,7 @@ function members(R, imports = { R }) {
   const imports = logging({ R, m() {}, s() {}, make() {}, "[constructor]r"() {},
                             "[method]r.m"() {}, "[static]r.s"() {} }, "");
   const { callM, callS } = members(R, imports);
-  assertDeepEq(log, ["get R", "R get prototype", "proto get Symbol(Symbol.dispose)",
-                     "R get prototype", "proto get m", "R get s"]);
+  assertDeepEq(log, ["get R", "R get prototype", "proto get m", "R get s"]);
   F.prototype.m = () => -1;
   F.s = () => -1;
   const value = Object.create(proto);
@@ -292,78 +291,25 @@ for (const R3 of [undefined, null, 42, {}, class Unrelated {}]) {
   assertEq(r1ToR3(c), c);
 }
 
-// Own handles dropped by the guest call the Symbol.dispose read from the
-// constructor's prototype at instantiation, with the value as `this`.
-const disposeComponent = new WebAssembly.Component(wasmTextToBinary(`(component
+// Dropping a handle doesn't call anything on the resource.
+const dropComponent = new WebAssembly.Component(wasmTextToBinary(`(component
   (import "r" (type $r (sub resource)))
   (core func $drop (canon resource.drop $r))
   (core module $M
     (import "" "drop" (func $drop (param i32)))
-    (global $kept (mut i32) (i32.const 0))
-    (func (export "drop") (param i32) (call $drop (local.get 0)))
-    (func (export "give-back") (param i32) (result i32) (local.get 0))
-    (func (export "keep") (param i32) (global.set $kept (local.get 0)))
-    (func (export "drop-kept") (call $drop (global.get $kept)))
-    (func (export "ok") (result i32) (i32.const 1)))
+    (func (export "drop") (param i32) (call $drop (local.get 0))))
   (core instance $m (instantiate $M (with "" (instance (export "drop" (func $drop))))))
   (func (export "drop-own") (param "x" (own $r)) (canon lift (core func $m "drop")))
   (func (export "drop-borrow") (param "x" (borrow $r)) (canon lift (core func $m "drop")))
-  (func (export "give-back") (param "x" (own $r)) (result (own $r))
-    (canon lift (core func $m "give-back")))
-  (func (export "keep") (param "x" (own $r)) (canon lift (core func $m "keep")))
-  (func (export "drop-kept") (canon lift (core func $m "drop-kept")))
-  (func (export "ok") (result u32) (canon lift (core func $m "ok")))
 )`));
-function disposing(R) {
-  return new WebAssembly.ComponentInstance(disposeComponent, { R }).exports;
-}
-{
-  const disposed = [];
-  class C {
-    [Symbol.dispose]() { disposed.push(this); }
-  }
-  const { dropOwn, dropBorrow, giveBack, keep, dropKept } = disposing(C);
-  const original = C.prototype[Symbol.dispose];
-  C.prototype[Symbol.dispose] = () => { throw new Error("replaced"); };
-
-  const a = new C();
-  a[Symbol.dispose] = () => { throw new Error("own property"); };
-  dropOwn(a);
-  assertDeepEq(disposed, [a]);
-
-  const b = new C();
-  keep(b);
-  assertEq(disposed.length, 1);
-  dropKept();
-  assertEq(disposed[1], b);
-
-  const c = new C();
-  dropBorrow(c);
-  assertEq(giveBack(c), c);
-  assertEq(disposed.length, 2);
-  C.prototype[Symbol.dispose] = original;
-}
-
-// Without a callable Symbol.dispose on the prototype, dropping does nothing.
-for (const C of [
-  class {},
-  class { static { this.prototype[Symbol.dispose] = 1; } },
-  Object.defineProperty(() => {}, Symbol.hasInstance, { value: () => true }),
-]) {
-  const { dropOwn, ok } = disposing(C);
-  dropOwn(C.prototype ? new C() : {});
-  assertEq(ok(), 1);
-}
-
-// A throwing Symbol.dispose traps and locks down the instance.
 {
   class C {
-    [Symbol.dispose]() { throw new Error("dispose"); }
+    [Symbol.dispose]() { throw new Error("disposed"); }
   }
-  const { dropOwn, ok } = disposing(C);
-  assertErrorMessage(() => dropOwn(new C()), WebAssembly.RuntimeError,
-                     /exception thrown by a resource's Symbol.dispose/);
-  assertErrorMessage(() => ok(), WebAssembly.RuntimeError, /locked down/);
+  const { dropOwn, dropBorrow } =
+    new WebAssembly.ComponentInstance(dropComponent, { R: C }).exports;
+  dropOwn(new C());
+  dropBorrow(new C());
 }
 
 // Brand checks of host resources, by conversions to own and borrow handles in

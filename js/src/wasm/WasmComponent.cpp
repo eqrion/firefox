@@ -2022,7 +2022,6 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   TraceEdge(trc, &mayLeaveGlobal_, "may leave global");
   handles_.trace(trc);
   hostResourceCtors_.trace(trc);
-  hostResourceDisposers_.trace(trc);
   guestResourceClasses_.trace(trc);
   for (ComponentCallScope& scope : callScopes_) {
     scope.trace(trc);
@@ -2392,35 +2391,6 @@ static bool IsGuestResourceClass(const JSObject& obj) {
          obj.as<JSFunction>().maybeNative() == GuestResourceClassConstruct;
 }
 
-// The %Symbol.dispose% method of a guest resource class's prototype, the
-// JS-API's "dispose a guest resource object".
-static bool GuestResourceDispose(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  if (!args.thisv().isObject() ||
-      !args.thisv().toObject().is<WasmComponentResourceObject>()) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_WASM_COMPONENT_BAD_RESOURCE);
-    return false;
-  }
-  Rooted<WasmComponentResourceObject*> resource(
-      cx, &args.thisv().toObject().as<WasmComponentResourceObject>());
-  args.rval().setUndefined();
-  if (!resource->hasRep()) {
-    return true;
-  }
-  if (resource->lendCount() != 0) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_WASM_COMPONENT_RESOURCE_LENT);
-    return false;
-  }
-  JSFunction& resourceClass = resource->resourceClass();
-  ComponentInstance& instance = GuestResourceClassInstance(resourceClass);
-  ResourceTypeId resourceType = GuestResourceClassType(resourceClass);
-  int32_t rep = resource->rep();
-  instance.detachGuestResource(resourceType, resource);
-  return instance.dropGuestResource(cx, resourceType, rep);
-}
-
 // The cleanup callback of a guest resource class's FinalizationRegistry, the
 // JS-API's "finalize a guest resource object", given the rep.
 static bool GuestResourceCleanup(JSContext* cx, unsigned argc, Value* vp) {
@@ -2760,7 +2730,6 @@ bool ComponentInstance::readImports(JSContext* cx,
   size_t numResourceTypes = component_->resourceTypes().length();
   if (!importValues.resize(component_->imports().length()) ||
       !hostResourceCtors_.resize(numResourceTypes) ||
-      !hostResourceDisposers_.resize(numResourceTypes) ||
       !guestResourceClasses_.resize(numResourceTypes)) {
     ReportOutOfMemory(cx);
     return false;
@@ -2879,24 +2848,6 @@ bool ComponentInstance::readImport(JSContext* cx, ComponentImportScope& scope,
       return false;
     }
     hostResourceCtors_[resourceType->index()] = ctor;
-
-    // The disposer is captured now, and called when a resource is dropped.
-    RootedValue proto(cx);
-    if (!GetProperty(cx, ctor, ctor, cx->names().prototype, &proto)) {
-      return false;
-    }
-    if (proto.isObject()) {
-      RootedObject protoObj(cx, &proto.toObject());
-      RootedId disposeId(cx,
-                         PropertyKey::Symbol(cx->wellKnownSymbols().dispose));
-      RootedValue dispose(cx);
-      if (!GetProperty(cx, protoObj, protoObj, disposeId, &dispose)) {
-        return false;
-      }
-      if (IsCallable(dispose)) {
-        hostResourceDisposers_[resourceType->index()] = &dispose.toObject();
-      }
-    }
     return true;
   }
 
@@ -3431,26 +3382,12 @@ static JSFunction* CreateGuestResourceClass(
   if (!proto) {
     return nullptr;
   }
-  Rooted<JSAtom*> disposeName(
-      cx, Atomize(cx, "[Symbol.dispose]", strlen("[Symbol.dispose]")));
-  if (!disposeName) {
-    return nullptr;
-  }
-  RootedFunction dispose(
-      cx, NewNativeFunction(cx, GuestResourceDispose, 0, disposeName));
-  if (!dispose) {
-    return nullptr;
-  }
-
   RootedValue protoValue(cx, ObjectValue(*proto));
   RootedValue classValue(cx, ObjectValue(*resourceClass));
-  RootedValue disposeValue(cx, ObjectValue(*dispose));
   RootedValue nameValue(cx, StringValue(name));
-  RootedId disposeId(cx, PropertyKey::Symbol(cx->wellKnownSymbols().dispose));
   RootedId toStringTagId(
       cx, PropertyKey::Symbol(cx->wellKnownSymbols().toStringTag));
-  if (!DefineDataProperty(cx, proto, disposeId, disposeValue, 0) ||
-      !DefineDataProperty(cx, proto, toStringTagId, nameValue,
+  if (!DefineDataProperty(cx, proto, toStringTagId, nameValue,
                           JSPROP_READONLY) ||
       !DefineDataProperty(cx, proto, cx->names().constructor, classValue, 0) ||
       !DefineDataProperty(cx, resourceClass, cx->names().prototype, protoValue,

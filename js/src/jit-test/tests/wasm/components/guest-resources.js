@@ -4,9 +4,9 @@
 // values are guest resource objects of guest resource classes.
 
 // $R's rep is the argument to its constructor, and its destructor calls
-// `dropped` with the rep, or traps if `dtorTraps`. `[method]r.lend` calls
+// `dropped` with the rep. `[method]r.lend` calls
 // `lend` while the resource is borrowed.
-function instantiate({ dtorTraps = false, dropped = () => {}, lend = () => {} } = {}) {
+function instantiate({ dropped = () => {}, lend = () => {} } = {}) {
   return new WebAssembly.ComponentInstance(
     new WebAssembly.Component(wasmTextToBinary(`(component
       (import "dropped" (func $dropped (param "rep" s32)))
@@ -15,8 +15,7 @@ function instantiate({ dtorTraps = false, dropped = () => {}, lend = () => {} } 
       (core func $lend' (canon lower (func $lend)))
       (core module $Dtor
         (import "" "dropped" (func $dropped (param i32)))
-        (func (export "dtor") (param i32)
-          ${dtorTraps ? "unreachable" : "(call $dropped (local.get 0))"}))
+        (func (export "dtor") (param i32) (call $dropped (local.get 0))))
       (core instance $dtor (instantiate $Dtor
         (with "" (instance (export "dropped" (func $dropped'))))))
       (type $R (resource (rep i32) (dtor (core func $dtor "dtor"))))
@@ -82,9 +81,9 @@ function instantiate({ dtorTraps = false, dropped = () => {}, lend = () => {} } 
                { value: R.prototype, writable: false, enumerable: false, configurable: false });
   assertEq(Object.getPrototypeOf(R.prototype), Object.prototype);
   assertDeepEq(Reflect.ownKeys(R.prototype),
-               ["constructor", "rep", "add", "lend", Symbol.dispose, Symbol.toStringTag]);
+               ["constructor", "rep", "add", "lend", Symbol.toStringTag]);
   assertDeepEq(Reflect.ownKeys(R).sort(), ["length", "make", "name", "prototype"]);
-  for (const key of ["constructor", "rep", "add", "lend", Symbol.dispose]) {
+  for (const key of ["constructor", "rep", "add", "lend"]) {
     const desc = Object.getOwnPropertyDescriptor(R.prototype, key);
     assertEq(desc.writable, true);
     assertEq(desc.enumerable, false);
@@ -93,8 +92,6 @@ function instantiate({ dtorTraps = false, dropped = () => {}, lend = () => {} } 
   assertEq(R.prototype.constructor, R);
   assertDeepEq(Object.getOwnPropertyDescriptor(R.prototype, Symbol.toStringTag),
                { value: "R", writable: false, enumerable: false, configurable: true });
-  assertEq(R.prototype[Symbol.dispose].name, "[Symbol.dispose]");
-  assertEq(R.prototype[Symbol.dispose].length, 0);
   assertEq(R.prototype.rep.name, "rep");
   assertEq(R.prototype.rep.length, 0);
   assertEq(R.prototype.add.length, 1);
@@ -139,49 +136,24 @@ function instantiate({ dtorTraps = false, dropped = () => {}, lend = () => {} } 
   }
 }
 
-// Disposing calls the destructor once, with the rep.
-{
-  const dropped = [];
-  const { R } = instantiate({ dropped: rep => dropped.push(rep) });
-  const r = new R(-5);
-  assertEq(r[Symbol.dispose](), undefined);
-  assertEq(r[Symbol.dispose](), undefined);
-  assertDeepEq(dropped, [-5]);
-  assertErrorMessage(() => r.rep(), TypeError, /dropped or passed/);
-  assertErrorMessage(() => R.prototype[Symbol.dispose].call({}), TypeError,
-                     /not a resource of the expected type/);
-}
-
-// A borrowed resource can't be disposed until the call returns.
+// A borrowed resource can't be passed as an own until the call returns.
 {
   const log = [];
   let current;
-  const { R } = instantiate({
-    dropped: rep => log.push(`dropped ${rep}`),
+  let R, take;
+  ({ R, take } = instantiate({
     lend() {
       try {
-        current[Symbol.dispose]();
+        take(current);
       } catch (e) {
         log.push(e.message);
       }
     },
-  });
+  }));
   current = new R(3);
   assertEq(current.lend(), 3);
-  current[Symbol.dispose]();
-  assertDeepEq(log, ["resource is lent to a call", "dropped 3"]);
-}
-
-// A trapping destructor locks down the instance.
-{
-  const { R } = instantiate({ dtorTraps: true });
-  const a = new R(1);
-  const b = new R(2);
-  assertErrorMessage(() => a[Symbol.dispose](), WebAssembly.RuntimeError,
-                     /unreachable/);
-  assertErrorMessage(() => b.rep(), WebAssembly.RuntimeError, /locked down/);
-  assertErrorMessage(() => b[Symbol.dispose](), WebAssembly.RuntimeError,
-                     /locked down/);
+  assertEq(take(current), 3);
+  assertDeepEq(log, ["resource is lent to a call"]);
 }
 
 // Objects of subclasses get their prototype.
@@ -220,12 +192,11 @@ function instantiate({ dtorTraps = false, dropped = () => {}, lend = () => {} } 
   (() => {
     new R(1);
     take(new R(2));
-    new R(3)[Symbol.dispose]();
   })();
-  assertDeepEq(dropped, [3]);
+  assertDeepEq(dropped, []);
   gc();
   drainJobQueue();
-  assertDeepEq(dropped.sort(), [1, 3]);
+  assertDeepEq(dropped, [1]);
 }
 
 // Guest resource classes can't be imported by another instance.

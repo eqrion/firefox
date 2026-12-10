@@ -228,7 +228,6 @@ function makeR(log) {
   });
   instantiateMembers(ctor);
   assertDeepEq(log, [
-    "ctor get prototype", "proto get Symbol(Symbol.dispose)",
     "ctor get prototype", "proto getOwnPropertyDescriptor p",
     "ctor get prototype", "proto getOwnPropertyDescriptor p",
     "ctor getOwnPropertyDescriptor q",
