@@ -867,12 +867,19 @@ JS_PUBLIC_API bool JS::FinishCompileForESM(
 }
 
 bool wasm::GetModuleExportNames(
-    JSContext* cx, HandleObject wasmModuleObject,
+    JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<JSString*>> exportNames) {
   MOZ_ASSERT(exportNames.empty());
 
+#ifdef ENABLE_WASM_COMPONENTS
+  if (moduleSource->is<WasmComponentObject>()) {
+    return GetComponentExportNamesForESM(
+        cx, moduleSource->as<WasmComponentObject>().component(), exportNames);
+  }
+#endif
+
   const ModuleMetadata& moduleMeta =
-      wasmModuleObject->as<WasmModuleObject>().module().moduleMeta();
+      moduleSource->as<WasmModuleObject>().module().moduleMeta();
 
   if (!exportNames.reserve(moduleMeta.exports.length())) {
     ReportOutOfMemory(cx);
@@ -894,11 +901,18 @@ bool wasm::GetModuleExportNames(
 }
 
 bool wasm::GetModuleImports(
-    JSContext* cx, HandleObject wasmModuleObject,
+    JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports) {
   MOZ_ASSERT(imports.empty());
 
-  const Module& module = wasmModuleObject->as<WasmModuleObject>().module();
+#ifdef ENABLE_WASM_COMPONENTS
+  if (moduleSource->is<WasmComponentObject>()) {
+    return GetComponentImportsForESM(
+        cx, moduleSource->as<WasmComponentObject>().component(), imports);
+  }
+#endif
+
+  const Module& module = moduleSource->as<WasmModuleObject>().module();
 
   ImportPtrVector externalImports;
   if (!GetExternalImports(cx, module, &externalImports)) {
@@ -3281,11 +3295,8 @@ static bool IsComponentInstance(HandleValue v) {
 /* static */
 bool WasmComponentInstanceObject::exportsGetterImpl(JSContext* cx,
                                                     const CallArgs& args) {
-  args.rval().setObject(args.thisv()
-                            .toObject()
-                            .as<WasmComponentInstanceObject>()
-                            .getReservedSlotTyped(EXPORTS_SLOT)
-                            .toObject());
+  args.rval().setObject(
+      args.thisv().toObject().as<WasmComponentInstanceObject>().exportsObj());
   return true;
 }
 
@@ -3369,6 +3380,10 @@ WasmComponentInstanceObject* WasmComponentInstanceObject::create(
   obj->initReservedSlotTyped(EXPORTS_SLOT, ObjectValue(*exportsObj));
 
   return obj;
+}
+
+JSObject& WasmComponentInstanceObject::exportsObj() const {
+  return getReservedSlotTyped(EXPORTS_SLOT).toObject();
 }
 
 /* static */

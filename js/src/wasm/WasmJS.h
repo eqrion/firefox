@@ -86,14 +86,18 @@ struct ImportValues;
 [[nodiscard]] bool GetImports(JSContext* cx, const Module& module,
                               HandleObject importObj, ImportValues* imports);
 
+// The export names of the module record for a WebAssembly.Module or
+// WebAssembly.Component, in the order of the bindings of its environment.
 [[nodiscard]] bool GetModuleExportNames(
-    JSContext* cx, HandleObject wasmModuleObject,
+    JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<JSString*>> exportNames);
 
-// Each import is a (module specifier, export name) pair. Imports satisfied by a
-// builtin module are omitted, as they are not resolved against other modules.
+// The imports of the module record for a WebAssembly.Module or
+// WebAssembly.Component. Each import is a (module specifier, export name) pair.
+// Imports satisfied by a builtin are omitted, as they are not resolved against
+// other modules.
 [[nodiscard]] bool GetModuleImports(
-    JSContext* cx, HandleObject wasmModuleObject,
+    JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports);
 
 // For testing cross-process (de)serialization, this pair of functions are
@@ -616,6 +620,7 @@ class WasmComponentInstanceObject : public NativeObject {
       const RefPtr<const wasm::Component> component, HandleObject importObj);
 
   wasm::ComponentInstance& instance() const;
+  JSObject& exportsObj() const;
 };
 
 // The JS-API's guest resource object: the JS value of an owned resource of a
@@ -655,6 +660,9 @@ class WasmComponentResourceObject : public NativeObject {
 
 #ifdef NIGHTLY_BUILD
 bool WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record);
+#  ifdef ENABLE_WASM_COMPONENTS
+bool WasmComponentExecute(JSContext* cx, Handle<ModuleObject*> record);
+#  endif
 
 // Resolves an import of a wasm module record, which linking has validated.
 ResolvedBindingObject* ResolveWasmModuleImport(JSContext* cx,

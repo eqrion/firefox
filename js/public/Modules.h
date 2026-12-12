@@ -225,11 +225,11 @@ extern JS_PUBLIC_API JSObject* CompileWasmModule(
     js::Vector<uint8_t, 0, js::MallocAllocPolicy>& srcBuf);
 
 /**
- * Create a module record for a WebAssembly.Module object produced by
- * JS::FinishCompileForESM.
+ * Create a module record for a WebAssembly.Module or WebAssembly.Component
+ * object produced by JS::FinishCompileForESM.
  */
-extern JS_PUBLIC_API JSObject* CreateWasmModule(
-    JSContext* cx, Handle<JSObject*> wasmModuleObject);
+extern JS_PUBLIC_API JSObject* CreateWasmModule(JSContext* cx,
+                                                Handle<JSObject*> moduleSource);
 
 /**
  * Set a private value associated with a source text module record.
