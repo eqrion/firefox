@@ -1697,6 +1697,15 @@ static bool CheckLimits(JSContext* cx, uint64_t validationMax, LimitsKind kind,
   return true;
 }
 
+// Whether the objects of `Class` are module sources, which inherit from
+// %AbstractModuleSource% with ESM-integration.
+template <class Class>
+static constexpr bool IsModuleSourceClass =
+#ifdef ENABLE_WASM_COMPONENTS
+    std::is_same_v<Class, WasmComponentObject> ||
+#endif
+    std::is_same_v<Class, WasmModuleObject>;
+
 template <class Class, const char* name>
 static JSObject* CreateWasmConstructor(JSContext* cx, JSProtoKey key) {
   Rooted<JSAtom*> className(cx, Atomize(cx, name, strlen(name)));
@@ -1706,7 +1715,7 @@ static JSObject* CreateWasmConstructor(JSContext* cx, JSProtoKey key) {
 
 #ifdef NIGHTLY_BUILD
   if (JS::Prefs::experimental_wasm_esm_integration()) {
-    if constexpr (std::is_same_v<Class, WasmModuleObject>) {
+    if constexpr (IsModuleSourceClass<Class>) {
       RootedObject proto(cx, GlobalObject::getOrCreateConstructor(
                                  cx, JSProto_AbstractModuleSource));
       if (!proto) {
@@ -1970,7 +1979,9 @@ const JSClass& WasmModuleObject::protoClass_ = PlainObject::class_;
 static constexpr char WasmModuleName[] = "Module";
 
 // https://webassembly.github.io/esm-integration/js-api/index.html#modules
-static JSObject* CreateWasmModulePrototype(JSContext* cx, JSProtoKey key) {
+template <class Class>
+static JSObject* CreateModuleSourcePrototype(JSContext* cx, JSProtoKey key) {
+  static_assert(IsModuleSourceClass<Class>);
 #ifdef NIGHTLY_BUILD
   if (JS::Prefs::experimental_wasm_esm_integration()) {
     RootedObject abstractModuleSourceProto(
@@ -1980,16 +1991,16 @@ static JSObject* CreateWasmModulePrototype(JSContext* cx, JSProtoKey key) {
       return nullptr;
     }
     return GlobalObject::createBlankPrototypeInheriting(
-        cx, &WasmModuleObject::protoClass_, abstractModuleSourceProto);
+        cx, &Class::protoClass_, abstractModuleSourceProto);
   }
 #endif
   return GlobalObject::createBlankPrototype(cx, cx->global(),
-                                            &WasmModuleObject::protoClass_);
+                                            &Class::protoClass_);
 }
 
 const ClassSpec WasmModuleObject::classSpec_ = {
     CreateWasmConstructor<WasmModuleObject, WasmModuleName>,
-    CreateWasmModulePrototype,
+    CreateModuleSourcePrototype<WasmModuleObject>,
     WasmModuleObject::static_methods,
     nullptr,
     WasmModuleObject::methods,
@@ -2696,7 +2707,7 @@ static constexpr char WasmComponentName[] = "Component";
 
 const ClassSpec WasmComponentObject::classSpec_ = {
     CreateWasmConstructor<WasmComponentObject, WasmComponentName>,
-    GenericCreatePrototype<WasmComponentObject>,
+    CreateModuleSourcePrototype<WasmComponentObject>,
     WasmComponentObject::static_methods,
     nullptr,
     WasmComponentObject::methods,
