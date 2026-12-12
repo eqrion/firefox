@@ -12,11 +12,12 @@
 
 #include "jstypes.h"  // JS_PUBLIC_API
 
-#include "js/AllocPolicy.h"  // js::SystemAllocPolicy
-#include "js/RefCounted.h"   // AtomicRefCounted
-#include "js/TypeDecls.h"    // HandleObject
-#include "js/Utility.h"      // JS::UniqueChars
-#include "js/Vector.h"       // js::Vector
+#include "js/AllocPolicy.h"    // js::SystemAllocPolicy
+#include "js/RefCounted.h"     // AtomicRefCounted
+#include "js/TypeDecls.h"      // HandleObject
+#include "js/Utility.h"        // JS::UniqueChars
+#include "js/Vector.h"         // js::Vector
+#include "js/WasmComponent.h"  // JS::WasmComponent
 
 namespace JS {
 
@@ -65,7 +66,11 @@ struct ESMCompileResult {
   };
 
   Status status = Status::OutOfMemory;
+  // On success, exactly one of `module` and `component` is set.
   RefPtr<const WasmModule> module;
+#ifdef ENABLE_WASM_COMPONENTS
+  RefPtr<const WasmComponent> component;
+#endif
   UniqueChars error;
   WasmCompileWarnings warnings;
 };

@@ -636,12 +636,41 @@ static bool ReportCompileWarnings(JSContext* cx,
   return true;
 }
 
+// The compile arguments for ESM-integration. Whether the bytes are a module or
+// a component is only known once they are compiled, so there are arguments for
+// either.
+struct ESMCompileArgs : JS::WasmCompileArgs {
+  SharedCompileArgs module;
+#ifdef ENABLE_WASM_COMPONENTS
+  // Null if components are unavailable.
+  SharedCompileArgs component;
+#endif
+};
+
+static bool InitESMScriptedCaller(JSContext* cx,
+                                  const JS::ReadOnlyCompileOptions& options,
+                                  ScriptedCaller* scriptedCaller) {
+  if (options.filename()) {
+    scriptedCaller->source = DuplicateString(cx, options.filename().c_str());
+    if (!scriptedCaller->source) {
+      return false;
+    }
+    scriptedCaller->kind = ScriptedCallerKind::Url;
+  }
+  return true;
+}
+
 // https://webassembly.github.io/esm-integration/js-api/index.html#esm-integration
 JS_PUBLIC_API JS::SharedWasmCompileArgs JS::BuildCompileArgsForESM(
     JSContext* cx, const JS::ReadOnlyCompileOptions& options) {
   MOZ_ASSERT(!cx->zone()->isAtomsZone());
   AssertHeapIsIdle();
   CHECK_THREAD(cx);
+
+  RefPtr<ESMCompileArgs> args = cx->new_<ESMCompileArgs>();
+  if (!args) {
+    return nullptr;
+  }
 
   FeatureOptions featureOptions;
   // Step 4 (reordered). Let builtinSetNames be « "js-string" ».
@@ -659,15 +688,34 @@ JS_PUBLIC_API JS::SharedWasmCompileArgs JS::BuildCompileArgsForESM(
   }
 
   ScriptedCaller scriptedCaller;
-  if (options.filename()) {
-    scriptedCaller.source = DuplicateString(cx, options.filename().c_str());
-    if (!scriptedCaller.source) {
+  if (!InitESMScriptedCaller(cx, options, &scriptedCaller)) {
+    return nullptr;
+  }
+  args->module =
+      CompileArgs::buildAndReport(cx, std::move(scriptedCaller), featureOptions,
+                                  /* reportOOM */ true);
+  if (!args->module) {
+    return nullptr;
+  }
+
+#ifdef ENABLE_WASM_COMPONENTS
+  if (ComponentsAvailable(cx)) {
+    FeatureOptions componentOptions;
+    componentOptions.setIsComponent();
+    ScriptedCaller componentScriptedCaller;
+    if (!InitESMScriptedCaller(cx, options, &componentScriptedCaller)) {
       return nullptr;
     }
-    scriptedCaller.kind = ScriptedCallerKind::Url;
+    args->component = CompileArgs::buildAndReport(
+        cx, std::move(componentScriptedCaller), componentOptions,
+        /* reportOOM */ true);
+    if (!args->component) {
+      return nullptr;
+    }
   }
-  return CompileArgs::buildAndReport(cx, std::move(scriptedCaller),
-                                     featureOptions, /* reportOOM */ true);
+#endif
+
+  return args;
 }
 
 using ImportPtrVector = Vector<const Import*, 0, SystemAllocPolicy>;
@@ -722,17 +770,37 @@ static bool GetExternalImports(JSContext* cx, const Module& module,
 
 JS_PUBLIC_API JS::ESMCompileResult JS::CompileForESM(
     const WasmCompileArgs& compileArgs, const uint8_t* bytes, size_t length) {
+  const auto& esmArgs = static_cast<const ESMCompileArgs&>(compileArgs);
+
   // Step 1. Let stableBytes be a copy of the bytes held by the buffer bytes.
   // (Performed by caller)
   BytecodeSource bytecodeSource(bytes, length);
+  BytecodeBufferOrSource bytecode(bytecodeSource);
 
   // Step 2. Compile the WebAssembly module stableBytes and store the result
   //         as module.
   ESMCompileResult result;
-  result.module = CompileModule(static_cast<const CompileArgs&>(compileArgs),
-                                BytecodeBufferOrSource(bytecodeSource),
-                                &result.error, &result.warnings, nullptr);
-  if (result.module) {
+  bool compiled;
+#ifdef ENABLE_WASM_COMPONENTS
+  Decoder d(bytecodeSource.envSpan(), bytecodeSource.envRange().start);
+  if (esmArgs.component && IsComponent(d)) {
+    // ESM-integration enables all builtins of components.
+    ComponentBuiltins builtins;
+    builtins.jsGlobal = true;
+    builtins.jsCallbacks = true;
+    builtins.jsCast = true;
+    result.component = CompileComponent(*esmArgs.component, builtins, bytecode,
+                                        &result.error, &result.warnings);
+    compiled = !!result.component;
+  } else
+#endif
+  {
+    result.module = CompileModule(*esmArgs.module, bytecode, &result.error,
+                                  &result.warnings, nullptr);
+    compiled = !!result.module;
+  }
+
+  if (compiled) {
     result.status = ESMCompileResult::Status::Success;
   } else if (result.error) {
     result.status = ESMCompileResult::Status::Failed;
@@ -749,7 +817,7 @@ JS_PUBLIC_API bool JS::FinishCompileForESM(
   AssertHeapIsIdle();
   CHECK_THREAD(cx);
 
-  const Module* module = static_cast<const Module*>(compileResult.module.get());
+  const auto& esmArgs = static_cast<const ESMCompileArgs&>(compileArgs);
 
   if (!ReportCompileWarnings(cx, compileResult.warnings)) {
     return false;
@@ -764,9 +832,8 @@ JS_PUBLIC_API bool JS::FinishCompileForESM(
     case ESMCompileResult::Status::Failed: {
       RootedObject errorObj(cx);
       RootedObject nullStack(cx, nullptr);
-      if (!CreateCompileError(
-              cx, static_cast<const CompileArgs&>(compileArgs).scriptedCaller,
-              nullStack, compileResult.error.get(), &errorObj)) {
+      if (!CreateCompileError(cx, esmArgs.module->scriptedCaller, nullStack,
+                              compileResult.error.get(), &errorObj)) {
         return false;
       }
       RootedValue errorVal(cx, ObjectValue(*errorObj));
@@ -774,9 +841,25 @@ JS_PUBLIC_API bool JS::FinishCompileForESM(
       return false;
     }
     case ESMCompileResult::Status::Success:
-      MOZ_ASSERT(module);
       break;
   }
+
+#ifdef ENABLE_WASM_COMPONENTS
+  if (compileResult.component) {
+    const Component* component =
+        static_cast<const Component*>(compileResult.component.get());
+    RootedObject proto(
+        cx, GlobalObject::getOrCreatePrototype(cx, JSProto_WasmComponent));
+    if (!proto) {
+      return false;
+    }
+    moduleObj.set(WasmComponentObject::create(cx, *component, proto));
+    return !!moduleObj;
+  }
+#endif
+
+  const Module* module = static_cast<const Module*>(compileResult.module.get());
+  MOZ_ASSERT(module);
 
   // Step 6. Construct a WebAssembly module object from module, bytes,
   //         builtinSetNames and importedStringModule, and let module
@@ -3311,6 +3394,10 @@ bool WasmComponentInstanceObject::exportsGetterImpl(JSContext* cx,
   return true;
 }
 
+JSObject& WasmComponentInstanceObject::exportsObj() const {
+  return getReservedSlotTyped(EXPORTS_SLOT).toObject();
+}
+
 /* static */
 bool WasmComponentInstanceObject::exportsGetter(JSContext* cx, unsigned argc,
                                                 Value* vp) {
@@ -3391,10 +3478,6 @@ WasmComponentInstanceObject* WasmComponentInstanceObject::create(
   obj->initReservedSlotTyped(EXPORTS_SLOT, ObjectValue(*exportsObj));
 
   return obj;
-}
-
-JSObject& WasmComponentInstanceObject::exportsObj() const {
-  return getReservedSlotTyped(EXPORTS_SLOT).toObject();
 }
 
 /* static */

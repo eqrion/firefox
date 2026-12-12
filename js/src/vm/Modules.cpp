@@ -396,13 +396,12 @@ JS_PUBLIC_API JSObject* JS::CompileWasmModule(
   ESMCompileResult compileResult =
       CompileForESM(*compileArgs, srcBuf.begin(), srcBuf.length());
 
-  RootedObject wasmModuleObject(cx);
-  if (!FinishCompileForESM(cx, *compileArgs, compileResult,
-                           &wasmModuleObject)) {
+  RootedObject moduleSource(cx);
+  if (!FinishCompileForESM(cx, *compileArgs, compileResult, &moduleSource)) {
     return nullptr;
   }
 
-  return CreateWasmModule(cx, wasmModuleObject);
+  return CreateWasmModule(cx, moduleSource);
 }
 
 static bool GetWasmExportNameAtoms(
