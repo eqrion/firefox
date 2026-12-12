@@ -1126,6 +1126,9 @@ class js::CyclicModuleFields {
   LoadedModuleMap loadedModules;
   ImportEntryVector importEntries;
   ExportEntryVector exportEntries;
+  // The export names of a wasm module record, in the order of their bindings
+  // in its environment.
+  ExportNameVector wasmExportNames;
   IndirectBindingMap importBindings;
   UniquePtr<FunctionDeclarationVector> functionDeclarations;
   AsyncEvaluationOrder asyncEvaluationOrder;
@@ -1167,6 +1170,7 @@ void CyclicModuleFields::trace(JSTracer* trc) {
   loadedModules.trace(trc);
   importEntries.trace(trc);
   exportEntries.trace(trc);
+  wasmExportNames.trace(trc);
   importBindings.trace(trc);
   TraceEdge(trc, &topLevelCapability, "CyclicModuleFields::topLevelCapability");
   TraceEdge(trc, &asyncParentModules, "CyclicModuleFields::asyncParentModules");
@@ -1285,6 +1289,10 @@ Span<const ExportEntry> ModuleObject::starExportEntries() const {
 
 const ExportNameVector& ModuleObject::syntheticExportNames() const {
   return syntheticModuleFields()->exportNames;
+}
+
+const ExportNameVector& ModuleObject::wasmExportNames() const {
+  return cyclicModuleFields()->wasmExportNames;
 }
 
 void ModuleObject::initFunctionDeclarations(
@@ -1929,9 +1937,9 @@ void ModuleObject::initWasmExportBindings(JSContext* cx,
 }
 
 /* static */
-bool ModuleObject::createWasmEnvironment(JSContext* cx,
-                                         Handle<ModuleObject*> self,
-                                         Handle<ExportNameVector> exportNames) {
+bool ModuleObject::createWasmEnvironment(
+    JSContext* cx, Handle<ModuleObject*> self,
+    MutableHandle<ExportNameVector> exportNames) {
   Rooted<ModuleEnvironmentObject*> env(
       cx, ModuleEnvironmentObject::createForWasmModule(cx, self, exportNames));
   if (!env) {
@@ -1965,6 +1973,7 @@ bool ModuleObject::createWasmEnvironment(JSContext* cx,
   }
 
   self->setInitialEnvironment(env);
+  self->cyclicModuleFields()->wasmExportNames = std::move(exportNames.get());
   return true;
 }
 

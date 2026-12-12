@@ -602,6 +602,7 @@ class ModuleObject : public NativeObject {
   mozilla::Span<const ExportEntry> indirectExportEntries() const;
   mozilla::Span<const ExportEntry> starExportEntries() const;
   const ExportNameVector& syntheticExportNames() const;
+  const ExportNameVector& wasmExportNames() const;
 
   IndirectBindingMap& importBindings();
 
@@ -658,8 +659,9 @@ class ModuleObject : public NativeObject {
   static bool createSyntheticEnvironment(JSContext* cx,
                                          Handle<ModuleObject*> self,
                                          JS::HandleVector<Value> values);
-  static bool createWasmEnvironment(JSContext* cx, Handle<ModuleObject*> self,
-                                    Handle<ExportNameVector> exportNames);
+  static bool createWasmEnvironment(
+      JSContext* cx, Handle<ModuleObject*> self,
+      MutableHandle<ExportNameVector> exportNames);
 
   static void initWasmExportBindings(JSContext* cx, Handle<ModuleObject*> self,
                                      JS::HandleVector<Value> values);
