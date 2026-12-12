@@ -61,7 +61,9 @@ namespace js {
 
 class ArrayBufferObject;
 class ArrayBufferObjectMaybeShared;
+class ImportEntry;
 class JSStringBuilder;
+class ResolvedBindingObject;
 class TypedArrayObject;
 class WasmFunctionScope;
 class WasmInstanceScope;
@@ -653,6 +655,17 @@ class WasmComponentResourceObject : public NativeObject {
 
 #ifdef NIGHTLY_BUILD
 bool WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record);
+
+// Resolves an import of a wasm module record, which linking has validated.
+ResolvedBindingObject* ResolveWasmModuleImport(JSContext* cx,
+                                               Handle<ModuleObject*> record,
+                                               const ImportEntry& import);
+
+// Reads the value of a binding resolved for an import of a wasm module record,
+// through JS semantics rather than by directly linking a wasm export.
+bool GetResolvedBindingValue(JSContext* cx,
+                             Handle<ResolvedBindingObject*> binding,
+                             MutableHandleValue value);
 #endif
 
 }  // namespace js

@@ -935,6 +935,73 @@ bool wasm::GetModuleImports(
 }
 
 #ifdef NIGHTLY_BUILD
+// Steps 9.2 to 9.6 of
+// https://webassembly.github.io/esm-integration/js-api/index.html#module-execution
+ResolvedBindingObject* js::ResolveWasmModuleImport(JSContext* cx,
+                                                   Handle<ModuleObject*> record,
+                                                   const ImportEntry& import) {
+  Rooted<ModuleRequestObject*> moduleRequest(cx, import.moduleRequest());
+  Rooted<JSAtom*> name(cx, import.importName());
+
+  // Step 9.2. Let importedModule be GetImportedModule(record,
+  //           importedModuleName).
+  Rooted<ModuleObject*> importedModule(
+      cx, GetImportedModule(cx, record, moduleRequest));
+  if (!importedModule) {
+    return nullptr;
+  }
+
+  // Step 9.3. Let resolution be importedModule.ResolveExport(name).
+  Rooted<Value> resolution(cx);
+  ModuleErrorInfo errorInfo{import.lineNumber(), import.columnNumber()};
+  if (!ModuleResolveExport(cx, importedModule, name, &resolution, &errorInfo)) {
+    return nullptr;
+  }
+
+  // Step 9.4. Assert: resolution is a ResolvedBinding Record, as validated
+  //           during environment initialization.
+  MOZ_RELEASE_ASSERT(IsResolvedBinding(cx, resolution));
+
+  // Step 9.5. Let resolvedModule be resolution.[[Module]].
+  // Step 9.6. Let resolvedName be resolution.[[BindingName]].
+  return &resolution.toObject().as<ResolvedBindingObject>();
+}
+
+// Steps 9.7.1 and 9.9.1 to 9.9.2 of
+// https://webassembly.github.io/esm-integration/js-api/index.html#module-execution
+bool js::GetResolvedBindingValue(JSContext* cx,
+                                 Handle<ResolvedBindingObject*> binding,
+                                 MutableHandleValue value) {
+  Rooted<ModuleObject*> resolvedModule(cx, binding->module());
+
+  // Step 9.7. If resolvedName is ~namespace~,
+  if (binding->isNamespace()) {
+    // Step 9.7.1. Let v be GetModuleNamespace(resolvedModule).
+    JSObject* ns = GetOrCreateModuleNamespace(cx, resolvedModule,
+                                              binding->namespacePhase());
+    if (!ns) {
+      return false;
+    }
+    value.setObject(*ns);
+    return true;
+  }
+
+  // Step 9.9.1. Let env be resolvedModule.[[Environment]].
+  Rooted<ModuleEnvironmentObject*> env(cx, resolvedModule->environment());
+  MOZ_ASSERT(env);
+
+  // Step 9.9.2. Let v be ? env.GetBindingValue(resolvedName, true).
+  RootedId resolvedName(cx, AtomToId(binding->bindingName()));
+  if (!GetProperty(cx, env, env, resolvedName, value)) {
+    return false;
+  }
+  if (value.isMagic(JS_UNINITIALIZED_LEXICAL)) {
+    ReportUninitializedModuleBinding(cx, resolvedName);
+    return false;
+  }
+  return true;
+}
+
 // https://webassembly.github.io/esm-integration/js-api/index.html#module-execution
 bool js::WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record) {
   // Step 1. Assert: promiseCapability was not provided.
@@ -1038,61 +1105,20 @@ bool js::WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record) {
     // imports above skipped, so it is walked in lockstep here.
     MOZ_RELEASE_ASSERT(entryIndex < record->importEntries().size());
     const ImportEntry& import = record->importEntries()[entryIndex++];
-    Rooted<ModuleRequestObject*> moduleRequest(cx, import.moduleRequest());
-    Rooted<JSAtom*> importedModuleName(cx, moduleRequest->specifier());
-    Rooted<JSAtom*> name(cx, import.importName());
 
-    // Step 9.2. Let importedModule be GetImportedModule(record,
-    //           importedModuleName).
-    Rooted<ModuleObject*> importedModule(
-        cx, GetImportedModule(cx, record, moduleRequest));
-    if (!importedModule) {
-      return false;
-    }
-
-    // Step 9.3. Let resolution be importedModule.ResolveExport(name).
-    Rooted<Value> resolution(cx);
-    ModuleErrorInfo errorInfo{import.lineNumber(), import.columnNumber()};
-    if (!ModuleResolveExport(cx, importedModule, name, &resolution,
-                             &errorInfo)) {
-      return false;
-    }
-
-    // Step 9.4. Assert: resolution is a ResolvedBinding Record, as validated
-    //           during environment initialization.
-    MOZ_RELEASE_ASSERT(IsResolvedBinding(cx, resolution));
-
-    // Step 9.5. Let resolvedModule be resolution.[[Module]].
+    // Steps 9.2 to 9.6.
     Rooted<ResolvedBindingObject*> resolvedBinding(
-        cx, &resolution.toObject().as<ResolvedBindingObject>());
+        cx, ResolveWasmModuleImport(cx, record, import));
+    if (!resolvedBinding) {
+      return false;
+    }
     Rooted<ModuleObject*> resolvedModule(cx, resolvedBinding->module());
 
-    // Step 9.6. Let resolvedName be resolution.[[BindingName]].
-    // Step 9.7. If resolvedName is ~namespace~,
-    if (resolvedBinding->isNamespace()) {
-      // Step 9.7.1. Let v be GetModuleNamespace(resolvedModule).
-      Rooted<JSObject*> ns(
-          cx, GetOrCreateModuleNamespace(cx, resolvedModule,
-                                         resolvedBinding->namespacePhase()));
-      if (!ns) {
-        return false;
-      }
-
-      // Step 9.7.2. Read an import value v of type importtype into imports.
-      RootedValue v(cx, ObjectValue(*ns));
-      if (!AppendImportValue(cx, imp, importTypeIndex, importCodeMeta, v,
-                             imports.address())) {
-        return false;
-      }
-
-      // Step 9.7.3. Continue.
-      continue;
-    }
-
-    RootedId resolvedName(cx, AtomToId(resolvedBinding->bindingName()));
-
     // Step 9.8. If resolvedModule is a WebAssembly Module Record,
-    if (resolvedModule->isWasmModule()) {
+    // (A namespace binding was instead handled by step 9.7.)
+    if (!resolvedBinding->isNamespace() && resolvedModule->isWasmModule()) {
+      RootedId resolvedName(cx, AtomToId(resolvedBinding->bindingName()));
+
       // Step 9.8.1. If resolvedModule.[[Instance]] is ~empty~, throw a
       //             LinkError exception.
       Rooted<JSObject*> resolvedInstance(cx, resolvedModule->wasmInstance());
@@ -1183,27 +1209,20 @@ bool js::WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record) {
                              externVal, imports.address())) {
         return false;
       }
-    } else {
-      // Step 9.9. Otherwise,
-      // Step 9.9.1. Let env be resolvedModule.[[Environment]].
-      Rooted<ModuleEnvironmentObject*> env(cx, resolvedModule->environment());
-      MOZ_ASSERT(env);
+      continue;
+    }
 
-      // Step 9.9.2. Let v be ? env.GetBindingValue(resolvedName, true).
-      RootedValue v(cx);
-      if (!GetProperty(cx, env, env, resolvedName, &v)) {
-        return false;
-      }
-      if (v.isMagic(JS_UNINITIALIZED_LEXICAL)) {
-        ReportUninitializedModuleBinding(cx, resolvedName);
-        return false;
-      }
+    // Steps 9.7 and 9.9.
+    RootedValue v(cx);
+    if (!GetResolvedBindingValue(cx, resolvedBinding, &v)) {
+      return false;
+    }
 
-      // Step 9.9.3. Read an import value v of type importtype into imports.
-      if (!AppendImportValue(cx, imp, importTypeIndex, importCodeMeta, v,
-                             imports.address())) {
-        return false;
-      }
+    // Steps 9.7.2 and 9.9.3. Read an import value v of type importtype into
+    //                        imports.
+    if (!AppendImportValue(cx, imp, importTypeIndex, importCodeMeta, v,
+                           imports.address())) {
+      return false;
     }
   }
   MOZ_ASSERT(entryIndex == record->importEntries().size());
