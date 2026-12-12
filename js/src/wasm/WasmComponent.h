@@ -1105,6 +1105,9 @@ class Component : public JS::WasmComponent {
   // The JS-API builtins enabled for imports.
   ComponentBuiltins builtins_;
 
+  // The arguments the component was compiled with.
+  SharedCompileArgs compileArgs_;
+
   // See resourceTypes(). Several types can be the same resource type, as when
   // a resource type is exported with an ascribed (sub resource) bound, so this
   // maps each of them to its resource type.
@@ -1154,6 +1157,11 @@ class Component : public JS::WasmComponent {
 
   const ComponentBuiltins& builtins() const { return builtins_; }
   void setBuiltins(const ComponentBuiltins& builtins) { builtins_ = builtins; }
+
+  const ScriptedCaller& scriptedCaller() const {
+    return compileArgs_->scriptedCaller;
+  }
+  void setCompileArgs(const CompileArgs& args) { compileArgs_ = &args; }
 
   // --------------------------------------------------------------------------
   // Accessors and adders for each index space

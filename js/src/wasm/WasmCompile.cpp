@@ -1169,6 +1169,7 @@ SharedComponent wasm::CompileComponent(
   }
 
   c->setBuiltins(builtins);
+  c->setCompileArgs(args);
   return c;
 }
 #endif  // ENABLE_WASM_COMPONENTS
