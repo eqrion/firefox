@@ -1183,11 +1183,8 @@ struct MOZ_STACK_CLASS ComponentInstantiation {
   explicit ComponentInstantiation(JSContext* cx)
       : importValues(cx), loweredFuncs(cx) {}
 
-  // The callable read from the imports object for each function import, or
-  // null if it isn't callable.
-  //
-  // Indices correspond 1:1 with Component::imports(). Other sorts of imports
-  // are null for now, but will have values here once they are supported.
+  // The value read for each import, as readImport reads it. Indices
+  // correspond 1:1 with Component::imports().
   JS::RootedVector<JSObject*> importValues;
 
   // The function for each core func defined by (canon lower), created when it
@@ -1239,6 +1236,12 @@ class ComponentInstance {
   [[nodiscard]] bool readImports(JSContext* cx,
                                  ComponentInstantiation& instantiation,
                                  HandleObject importObj);
+
+  // The JS-API's "read an import" from `importObj`.
+  [[nodiscard]] bool readImport(JSContext* cx, HandleObject importObj,
+                                const ComponentName& name,
+                                const ComponentExternDesc& desc,
+                                MutableHandleObject result);
 
   // Gets the JS value of a core func, table, memory, global, or tag in the
   // component's index spaces.

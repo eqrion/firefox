@@ -1799,48 +1799,57 @@ bool ComponentInstance::readImports(JSContext* cx,
 
   for (size_t i = 0; i < component_->imports().length(); i++) {
     const ComponentImport& imp = component_->imports()[i];
-    const ComponentExternDesc& desc = imp.externDesc();
-    ComponentNameAnnotations annots = imp.name().annotations;
-
-    if (desc.sort() == ComponentSort::Type) {
-      if (!desc.asType().isAnyResource()) {
-        continue;
-      }
-      JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
+    if (!readImport(cx, importObj, imp.name(), imp.externDesc(),
+                    importValues[i])) {
       return false;
-    }
-
-    // Validation only allows importing types and functions.
-    MOZ_RELEASE_ASSERT(desc.sort() == ComponentSort::Func);
-    if (annots.contains(ComponentNameAnnotation::Constructor) ||
-        annots.contains(ComponentNameAnnotation::Method) ||
-        annots.contains(ComponentNameAnnotation::Static)) {
-      JS_ReportErrorASCII(cx,
-                          "resource function imports are not supported yet");
-      return false;
-    }
-
-    Rooted<JSAtom*> name(cx, ComponentJSName(cx, imp.name(), /*isType=*/false));
-    if (!name) {
-      return false;
-    }
-    RootedId nameId(cx, AtomToId(name));
-
-    RootedValue value(cx);
-    bool isGetter = annots.contains(ComponentNameAnnotation::Get);
-    if (isGetter || annots.contains(ComponentNameAnnotation::Set)) {
-      if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
-        return false;
-      }
-    } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
-      return false;
-    }
-
-    if (IsCallable(value)) {
-      importValues[i].set(&value.toObject());
     }
   }
+  return true;
+}
 
+bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
+                                   const ComponentName& name,
+                                   const ComponentExternDesc& desc,
+                                   MutableHandleObject result) {
+  using Annot = ComponentNameAnnotation;
+  ComponentNameAnnotations annots = name.annotations;
+  result.set(nullptr);
+
+  if (desc.sort() == ComponentSort::Type) {
+    if (!desc.asType().isAnyResource()) {
+      return true;
+    }
+    JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
+    return false;
+  }
+  // Validation only allows importing types and functions.
+  MOZ_RELEASE_ASSERT(desc.sort() == ComponentSort::Func);
+
+  if (annots.contains(Annot::Constructor) || annots.contains(Annot::Method) ||
+      annots.contains(Annot::Static)) {
+    JS_ReportErrorASCII(cx, "resource function imports are not supported yet");
+    return false;
+  }
+
+  Rooted<JSAtom*> jsName(cx, ComponentJSName(cx, name, /*isType=*/false));
+  if (!jsName) {
+    return false;
+  }
+  RootedId nameId(cx, AtomToId(jsName));
+
+  RootedValue value(cx);
+  bool isGetter = annots.contains(Annot::Get);
+  if (isGetter || annots.contains(Annot::Set)) {
+    if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
+      return false;
+    }
+  } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
+    return false;
+  }
+
+  if (IsCallable(value)) {
+    result.set(&value.toObject());
+  }
   return true;
 }
 

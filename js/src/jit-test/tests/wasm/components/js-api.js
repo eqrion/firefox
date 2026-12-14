@@ -312,3 +312,21 @@ for (const imports of [undefined, {}]) {
 
   assertEq(Error.isError(error2), true);
 }
+
+// A non-callable function import links a function that traps when called.
+{
+  const echoBytes = wasmTextToBinary(`(component
+    (import "echo" (func $echo))
+    (core func $echo' (canon lower (func $echo)))
+    (core module $M
+      (import "" "echo" (func $echo))
+      (func (export "run") (call $echo)))
+    (core instance $m (instantiate $M (with "" (instance (export "echo" (func $echo'))))))
+    (func $run (canon lift (core func $m "run")))
+    (export "run" (func $run))
+  )`);
+  const { instance } = settle(WebAssembly.instantiate(echoBytes, { echo: 1 })).value;
+  assertThrowsInstanceOf(() => instance.exports.run(), WebAssembly.RuntimeError);
+  const other = settle(WebAssembly.instantiate(new WebAssembly.Component(echoBytes), { echo: null })).value;
+  assertThrowsInstanceOf(() => other.exports.run(), WebAssembly.RuntimeError);
+}
