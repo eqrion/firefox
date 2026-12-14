@@ -6045,6 +6045,178 @@ enum class ComponentTypeBoundKindRaw : uint8_t {
   return true;
 }
 
+// [constructor], [method], and [static] must reference a preceding resource
+// type in their name, and [constructor] and [method] have additional
+// restrictions on results/params.
+template <typename HasFunc, typename GetFunc>
+static bool ValidateResourceFuncs(Decoder& d, const ComponentName& name,
+                                  const ComponentFuncType& funcType,
+                                  const HasFunc& hasItemWithName,
+                                  const GetFunc& getItemByName) {
+  if (!name.annotations.contains(ComponentNameAnnotation::Constructor) &&
+      !name.annotations.contains(ComponentNameAnnotation::Method) &&
+      !name.annotations.contains(ComponentNameAnnotation::Static)) {
+    return true;
+  }
+
+  mozilla::Span<const char> resourceName = name.resourceName();
+
+  bool resourceOk = false;
+  ComponentType resourceType;
+  if (hasItemWithName(resourceName)) {
+    const ComponentExternDesc& resourceTypeDesc = getItemByName(resourceName);
+    if (resourceTypeDesc.sort() == ComponentSort::Type &&
+        resourceTypeDesc.asType().isAnyResource()) {
+      resourceOk = true;
+      resourceType = resourceTypeDesc.asType();
+    }
+  }
+  if (!resourceOk) {
+    return d.failf(
+        "no preceding resource type named \"%.*s\" for func \"%.*s\"",
+        ComponentNameSpan_Printf(resourceName),
+        ComponentName_Printf(name.name));
+  }
+  MOZ_ASSERT(resourceType.isValid());
+
+  if (name.annotations.contains(ComponentNameAnnotation::Constructor)) {
+    bool resultOk = false;
+    if (funcType.resultType.isSome()) {
+      bool isOwn = funcType.resultType->kind() == ComponentTypeKind::Own &&
+                   funcType.resultType->asOwn() == resourceType;
+      bool isResultOwn =
+          funcType.resultType->kind() == ComponentTypeKind::Result &&
+          funcType.resultType->asResult().type.isSome() &&
+          funcType.resultType->asResult().type->kind() ==
+              ComponentTypeKind::Own &&
+          funcType.resultType->asResult().type->asOwn() == resourceType;
+      if (isOwn || isResultOwn) {
+        resultOk = true;
+      }
+    }
+    if (!resultOk) {
+      return d.failf("constructor \"%.*s\" must return (own %.*s)",
+                     ComponentName_Printf(name.name),
+                     ComponentNameSpan_Printf(resourceName));
+    }
+  } else if (name.annotations.contains(ComponentNameAnnotation::Method)) {
+    if (funcType.paramTypes.length() == 0 ||
+        funcType.paramNames[0].utf8Bytes() !=
+            mozilla::Span<const char>("self", strlen("self")) ||
+        funcType.paramTypes[0].kind() != ComponentTypeKind::Borrow ||
+        funcType.paramTypes[0].asBorrow() != resourceType) {
+      return d.failf(
+          "method \"%.*s\" must have a first parameter (param \"self\" "
+          "(borrow %.*s))",
+          ComponentName_Printf(name.name),
+          ComponentNameSpan_Printf(resourceName));
+    }
+  }
+
+  return true;
+}
+
+// [get] and [set] have restrictions on the number and type of their
+// params/results.
+template <typename HasFunc, typename GetFunc>
+static bool ValidateAccessors(Decoder& d, const ComponentName& name,
+                              const ComponentFuncType& funcType,
+                              const HasFunc& hasItemWithName,
+                              const GetFunc& getItemByName) {
+  bool isMethod = name.annotations.contains(ComponentNameAnnotation::Method);
+  if (name.annotations.contains(ComponentNameAnnotation::Get)) {
+    // [get] must have no parameters (except "self" for [method])
+    if (funcType.paramTypes.length() != (isMethod ? 1 : 0)) {
+      return d.failf("getter \"%.*s\" must have no parameters%s",
+                     ComponentName_Printf(name.name),
+                     isMethod ? " besides self" : "");
+    }
+    // [get] must return something, and if it returns result<T> then it must
+    // have an inner type
+    if (funcType.resultType.isNothing() ||
+        (funcType.resultType->kind() == ComponentTypeKind::Result &&
+         funcType.resultType->asResult().type.isNothing())) {
+      return d.failf("getter \"%.*s\" must return a value",
+                     ComponentName_Printf(name.name));
+    }
+  } else if (name.annotations.contains(ComponentNameAnnotation::Set)) {
+    // [set] must be preceded by a matching getter
+    CacheableName getterName;
+    if (!name.getterForSetter(&getterName)) {
+      return false;
+    }
+    if (!hasItemWithName(getterName.utf8Bytes())) {
+      return d.failf("setter \"%.*s\" must be preceded by getter \"%.*s\"",
+                     ComponentName_Printf(name.name),
+                     ComponentName_Printf(getterName));
+    }
+
+    // We know the getter previously validated.
+    const ComponentFuncType& getterType =
+        getItemByName(getterName.utf8Bytes()).asFunc().asFunc();
+    ComponentType getterPropertyType =
+        getterType.resultType->kind() == ComponentTypeKind::Result
+            ? getterType.resultType->asResult().type.value()
+            : getterType.resultType.value();
+
+    // [set] must have exactly one parameter (besides "self" for [method]),
+    // and this parameter must match the getter's property type
+    if (funcType.paramTypes.length() != (isMethod ? 2 : 1)) {
+      return d.failf("setter \"%.*s\" must have only one parameter%s",
+                     ComponentName_Printf(name.name),
+                     isMethod ? " besides self" : "");
+    }
+    if (funcType.paramTypes[isMethod ? 1 : 0] != getterPropertyType) {
+      return d.failf("setter \"%.*s\"'s parameter must match its getter",
+                     ComponentName_Printf(name.name));
+    }
+
+    // [set] must return nothing or result<E?> (no value type)
+    if (funcType.resultType.isSome() &&
+        (funcType.resultType->kind() != ComponentTypeKind::Result ||
+         funcType.resultType->asResult().type.isSome())) {
+      return d.failf("setter \"%.*s\" must return nothing",
+                     ComponentName_Printf(name.name));
+    }
+  }
+
+  return true;
+}
+
+// Validate extra conditions from name annotations like [constructor], [method],
+// [static], [get], and [set].
+template <typename HasFunc, typename GetFunc>
+static bool ValidateComponentNameAnnotations(
+    Decoder& d, const ComponentName& name,
+    const ComponentExternDesc& externDesc, const HasFunc& hasItemWithName,
+    const GetFunc& getItemByName) {
+  if (name.annotations.isEmpty()) {
+    return true;
+  }
+
+  if (externDesc.sort() != ComponentSort::Func) {
+    return d.fail("name annotations can only be used with functions");
+  }
+  const ComponentFuncType& funcType = externDesc.asFunc().asFunc();
+
+  if (!ValidateResourceFuncs(d, name, funcType, hasItemWithName,
+                             getItemByName)) {
+    return false;
+  }
+
+  if (!ValidateAccessors(d, name, funcType, hasItemWithName, getItemByName)) {
+    return false;
+  }
+
+  return true;
+}
+
+enum class AliasKindRaw : uint8_t {
+  ComponentExport = 0x00,
+  CoreExport = 0x01,
+  Outer = 0x02,
+};
+
 static const char* DefinitionKindName(DefinitionKind kind) {
   switch (kind) {
     case DefinitionKind::Function:
@@ -6329,12 +6501,6 @@ enum class CoreInstanceExprKind : uint8_t {
 
   return true;
 }
-
-enum class AliasKindRaw : uint8_t {
-  ComponentExport = 0x00,
-  CoreExport = 0x01,
-  Outer = 0x02,
-};
 
 [[nodiscard]] static bool DecodeComponentAlias(Decoder& d,
                                                MutableComponent& c) {
@@ -6755,172 +6921,6 @@ enum class CanonDefKindRaw : uint8_t {
     } break;
     default:
       return d.failf("unexpected canonical definition kind 0x%02x", kind);
-  }
-
-  return true;
-}
-
-// [constructor], [method], and [static] must reference a preceding resource
-// type in their name, and [constructor] and [method] have additional
-// restrictions on results/params.
-template <typename HasFunc, typename GetFunc>
-static bool ValidateResourceFuncs(Decoder& d, const ComponentName& name,
-                                  const ComponentFuncType& funcType,
-                                  const HasFunc& hasItemWithName,
-                                  const GetFunc& getItemByName) {
-  if (!name.annotations.contains(ComponentNameAnnotation::Constructor) &&
-      !name.annotations.contains(ComponentNameAnnotation::Method) &&
-      !name.annotations.contains(ComponentNameAnnotation::Static)) {
-    return true;
-  }
-
-  mozilla::Span<const char> resourceName = name.resourceName();
-
-  bool resourceOk = false;
-  ComponentType resourceType;
-  if (hasItemWithName(resourceName)) {
-    const ComponentExternDesc& resourceTypeDesc = getItemByName(resourceName);
-    if (resourceTypeDesc.sort() == ComponentSort::Type &&
-        resourceTypeDesc.asType().isAnyResource()) {
-      resourceOk = true;
-      resourceType = resourceTypeDesc.asType();
-    }
-  }
-  if (!resourceOk) {
-    return d.failf(
-        "no preceding resource type named \"%.*s\" for func \"%.*s\"",
-        ComponentNameSpan_Printf(resourceName),
-        ComponentName_Printf(name.name));
-  }
-  MOZ_ASSERT(resourceType.isValid());
-
-  if (name.annotations.contains(ComponentNameAnnotation::Constructor)) {
-    bool resultOk = false;
-    if (funcType.resultType.isSome()) {
-      bool isOwn = funcType.resultType->kind() == ComponentTypeKind::Own &&
-                   funcType.resultType->asOwn() == resourceType;
-      bool isResultOwn =
-          funcType.resultType->kind() == ComponentTypeKind::Result &&
-          funcType.resultType->asResult().type.isSome() &&
-          funcType.resultType->asResult().type->kind() ==
-              ComponentTypeKind::Own &&
-          funcType.resultType->asResult().type->asOwn() == resourceType;
-      if (isOwn || isResultOwn) {
-        resultOk = true;
-      }
-    }
-    if (!resultOk) {
-      return d.failf("constructor \"%.*s\" must return (own %.*s)",
-                     ComponentName_Printf(name.name),
-                     ComponentNameSpan_Printf(resourceName));
-    }
-  } else if (name.annotations.contains(ComponentNameAnnotation::Method)) {
-    if (funcType.paramTypes.length() == 0 ||
-        funcType.paramNames[0].utf8Bytes() !=
-            mozilla::Span<const char>("self", strlen("self")) ||
-        funcType.paramTypes[0].kind() != ComponentTypeKind::Borrow ||
-        funcType.paramTypes[0].asBorrow() != resourceType) {
-      return d.failf(
-          "method \"%.*s\" must have a first parameter (param \"self\" "
-          "(borrow %.*s))",
-          ComponentName_Printf(name.name),
-          ComponentNameSpan_Printf(resourceName));
-    }
-  }
-
-  return true;
-}
-
-// [get] and [set] have restrictions on the number and type of their
-// params/results.
-template <typename HasFunc, typename GetFunc>
-static bool ValidateAccessors(Decoder& d, const ComponentName& name,
-                              const ComponentFuncType& funcType,
-                              const HasFunc& hasItemWithName,
-                              const GetFunc& getItemByName) {
-  bool isMethod = name.annotations.contains(ComponentNameAnnotation::Method);
-  if (name.annotations.contains(ComponentNameAnnotation::Get)) {
-    // [get] must have no parameters (except "self" for [method])
-    if (funcType.paramTypes.length() != (isMethod ? 1 : 0)) {
-      return d.failf("getter \"%.*s\" must have no parameters%s",
-                     ComponentName_Printf(name.name),
-                     isMethod ? " besides self" : "");
-    }
-    // [get] must return something, and if it returns result<T> then it must
-    // have an inner type
-    if (funcType.resultType.isNothing() ||
-        (funcType.resultType->kind() == ComponentTypeKind::Result &&
-         funcType.resultType->asResult().type.isNothing())) {
-      return d.failf("getter \"%.*s\" must return a value",
-                     ComponentName_Printf(name.name));
-    }
-  } else if (name.annotations.contains(ComponentNameAnnotation::Set)) {
-    // [set] must be preceded by a matching getter
-    CacheableName getterName;
-    if (!name.getterForSetter(&getterName)) {
-      return false;
-    }
-    if (!hasItemWithName(getterName.utf8Bytes())) {
-      return d.failf("setter \"%.*s\" must be preceded by getter \"%.*s\"",
-                     ComponentName_Printf(name.name),
-                     ComponentName_Printf(getterName));
-    }
-
-    // We know the getter previously validated.
-    const ComponentFuncType& getterType =
-        getItemByName(getterName.utf8Bytes()).asFunc().asFunc();
-    ComponentType getterPropertyType =
-        getterType.resultType->kind() == ComponentTypeKind::Result
-            ? getterType.resultType->asResult().type.value()
-            : getterType.resultType.value();
-
-    // [set] must have exactly one parameter (besides "self" for [method]),
-    // and this parameter must match the getter's property type
-    if (funcType.paramTypes.length() != (isMethod ? 2 : 1)) {
-      return d.failf("setter \"%.*s\" must have only one parameter%s",
-                     ComponentName_Printf(name.name),
-                     isMethod ? " besides self" : "");
-    }
-    if (funcType.paramTypes[isMethod ? 1 : 0] != getterPropertyType) {
-      return d.failf("setter \"%.*s\"'s parameter must match its getter",
-                     ComponentName_Printf(name.name));
-    }
-
-    // [set] must return nothing or result<E?> (no value type)
-    if (funcType.resultType.isSome() &&
-        (funcType.resultType->kind() != ComponentTypeKind::Result ||
-         funcType.resultType->asResult().type.isSome())) {
-      return d.failf("setter \"%.*s\" must return nothing",
-                     ComponentName_Printf(name.name));
-    }
-  }
-
-  return true;
-}
-
-// Validate extra conditions from name annotations like [constructor], [method],
-// [static], [get], and [set].
-template <typename HasFunc, typename GetFunc>
-static bool ValidateComponentNameAnnotations(
-    Decoder& d, const ComponentName& name,
-    const ComponentExternDesc& externDesc, const HasFunc& hasItemWithName,
-    const GetFunc& getItemByName) {
-  if (name.annotations.isEmpty()) {
-    return true;
-  }
-
-  if (externDesc.sort() != ComponentSort::Func) {
-    return d.fail("name annotations can only be used with functions");
-  }
-  const ComponentFuncType& funcType = externDesc.asFunc().asFunc();
-
-  if (!ValidateResourceFuncs(d, name, funcType, hasItemWithName,
-                             getItemByName)) {
-    return false;
-  }
-
-  if (!ValidateAccessors(d, name, funcType, hasItemWithName, getItemByName)) {
-    return false;
   }
 
   return true;
