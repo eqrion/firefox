@@ -5040,7 +5040,7 @@ enum class ComponentNameFragmentKind {
 
 [[nodiscard]] static bool DecodeComponentName(Decoder& d, const char* thing,
                                               ComponentName* name) {
-  using Attr = ComponentNameAttribute;
+  using Annot = ComponentNameAnnotation;
 
   uint32_t len;
   if (!d.readVarU32(&len)) {
@@ -5053,8 +5053,8 @@ enum class ComponentNameFragmentKind {
     return d.fail("over-long name");
   }
 
-  ComponentNameAttributes attrs;
-  uint8_t attributesLength = 0;
+  ComponentNameAnnotations annots;
+  uint8_t annotationsLength = 0;
   uint32_t resourceNameLength = 0;
   Decoder nameDecoder(d.currentPosition(), d.currentPosition() + len,
                       d.currentOffset(), d.error(), d.warnings());
@@ -5093,43 +5093,44 @@ enum class ComponentNameFragmentKind {
     // does not recognize the symbols used to delimit namespaces, projections,
     // or versions.
 
-    const uint8_t* beforeAttributes = d.currentPosition();
+    const uint8_t* beforeAnnotations = d.currentPosition();
 
     // [constructor]/[method]/[static] must come first and are mutually
     // exclusive
     if (d.readLiteral("[constructor]")) {
-      attrs += Attr::Constructor;
+      annots += Annot::Constructor;
     } else if (d.readLiteral("[method]")) {
-      attrs += Attr::Method;
+      annots += Annot::Method;
     } else if (d.readLiteral("[static]")) {
-      attrs += Attr::Static;
+      annots += Annot::Static;
     }
 
     // Then we can see [get] or [set]
     if (d.readLiteral("[get]")) {
-      attrs += Attr::Get;
+      annots += Annot::Get;
     } else if (d.readLiteral("[set]")) {
-      attrs += Attr::Set;
+      annots += Annot::Set;
     }
 
-    const uint8_t* afterAttributes = d.currentPosition();
-    MOZ_ASSERT(afterAttributes - beforeAttributes <=
-               std::numeric_limits<decltype(attributesLength)>::max());
-    attributesLength = afterAttributes - beforeAttributes;
+    const uint8_t* afterAnnotations = d.currentPosition();
+    MOZ_ASSERT(afterAnnotations - beforeAnnotations <=
+               std::numeric_limits<decltype(annotationsLength)>::max());
+    annotationsLength = afterAnnotations - beforeAnnotations;
 
-    if (attrs.contains(Attr::Constructor)) {
-      if (attrs.contains(Attr::Get) || attrs.contains(Attr::Set)) {
+    if (annots.contains(Annot::Constructor)) {
+      if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
         return d.fail("cannot use [get] or [set] with [constructor]");
       }
       if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
         return false;
       }
-      resourceNameLength = d.currentPosition() - afterAttributes;
-    } else if (attrs.contains(Attr::Method) || attrs.contains(Attr::Static)) {
+      resourceNameLength = d.currentPosition() - afterAnnotations;
+    } else if (annots.contains(Annot::Method) ||
+               annots.contains(Annot::Static)) {
       if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
         return false;
       }
-      resourceNameLength = d.currentPosition() - afterAttributes;
+      resourceNameLength = d.currentPosition() - afterAnnotations;
       if (d.done()) {
         return d.failf("%s name ended unexpectedly", thing);
       } else if (!d.readLiteral(".")) {
@@ -5153,21 +5154,20 @@ enum class ComponentNameFragmentKind {
   if (!d.readUTF8Bytes(len, &utf8Bytes)) {
     MOZ_CRASH("full name should have been decoded earlier");
   }
-  *name = ComponentName(std::move(utf8Bytes), attrs, attributesLength,
+  *name = ComponentName(std::move(utf8Bytes), annots, annotationsLength,
                         resourceNameLength);
 
   return true;
 }
 
-[[nodiscard]] static bool DecodeComponentNameNoAttributes(Decoder& d,
-                                                          const char* thing,
-                                                          CacheableName* name) {
+[[nodiscard]] static bool DecodeComponentNameNoAnnotations(
+    Decoder& d, const char* thing, CacheableName* name) {
   ComponentName nameEx;
   if (!DecodeComponentName(d, thing, &nameEx)) {
     return false;
   }
-  if (!nameEx.attributes.isEmpty()) {
-    return d.failf("attributes are not allowed in %s names", thing);
+  if (!nameEx.annotations.isEmpty()) {
+    return d.failf("annotations are not allowed in %s names", thing);
   }
 
   *name = std::move(nameEx.name);
@@ -5299,7 +5299,7 @@ enum class ComponentTypeKindRaw : uint8_t {
 
       for (uint32_t i = 0; i < numFields; i++) {
         CacheableName name;
-        if (!DecodeComponentNameNoAttributes(d, "record field", &name)) {
+        if (!DecodeComponentNameNoAnnotations(d, "record field", &name)) {
           return false;
         }
         ComponentType type;
@@ -5348,7 +5348,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       for (uint32_t i = 0; i < numCases; i++) {
         CacheableName name;
         bool duplicate;
-        if (!DecodeComponentNameNoAttributes(d, "variant case", &name)) {
+        if (!DecodeComponentNameNoAnnotations(d, "variant case", &name)) {
           return false;
         }
         if (!caseNameDedup.add(name.utf8Bytes(), &duplicate)) {
@@ -5444,7 +5444,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       }
       for (uint32_t i = 0; i < numLabels; i++) {
         CacheableName name;
-        if (!DecodeComponentNameNoAttributes(d, "flag label", &name)) {
+        if (!DecodeComponentNameNoAnnotations(d, "flag label", &name)) {
           return false;
         }
         bool duplicate;
@@ -5483,7 +5483,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       }
       for (uint32_t i = 0; i < numCases; i++) {
         CacheableName name;
-        if (!DecodeComponentNameNoAttributes(d, "enum case", &name)) {
+        if (!DecodeComponentNameNoAnnotations(d, "enum case", &name)) {
           return false;
         }
         bool duplicate;
@@ -5592,7 +5592,7 @@ enum class ComponentTypeKindRaw : uint8_t {
 
       for (uint32_t i = 0; i < numParams; i++) {
         CacheableName name;
-        if (!DecodeComponentNameNoAttributes(d, "param", &name)) {
+        if (!DecodeComponentNameNoAnnotations(d, "param", &name)) {
           return false;
         }
         ComponentType type;
@@ -6599,9 +6599,9 @@ static bool ValidateResourceFuncs(Decoder& d, const ComponentName& name,
                                   const ComponentFuncType& funcType,
                                   const HasFunc& hasItemWithName,
                                   const GetFunc& getItemByName) {
-  if (!name.attributes.contains(ComponentNameAttribute::Constructor) &&
-      !name.attributes.contains(ComponentNameAttribute::Method) &&
-      !name.attributes.contains(ComponentNameAttribute::Static)) {
+  if (!name.annotations.contains(ComponentNameAnnotation::Constructor) &&
+      !name.annotations.contains(ComponentNameAnnotation::Method) &&
+      !name.annotations.contains(ComponentNameAnnotation::Static)) {
     return true;
   }
 
@@ -6625,7 +6625,7 @@ static bool ValidateResourceFuncs(Decoder& d, const ComponentName& name,
   }
   MOZ_ASSERT(resourceType.isValid());
 
-  if (name.attributes.contains(ComponentNameAttribute::Constructor)) {
+  if (name.annotations.contains(ComponentNameAnnotation::Constructor)) {
     bool resultOk = false;
     if (funcType.resultType.isSome()) {
       bool isOwn = funcType.resultType->kind() == ComponentTypeKind::Own &&
@@ -6645,7 +6645,7 @@ static bool ValidateResourceFuncs(Decoder& d, const ComponentName& name,
                      ComponentName_Printf(name.name),
                      ComponentNameSpan_Printf(resourceName));
     }
-  } else if (name.attributes.contains(ComponentNameAttribute::Method)) {
+  } else if (name.annotations.contains(ComponentNameAnnotation::Method)) {
     if (funcType.paramTypes.length() == 0 ||
         funcType.paramNames[0].utf8Bytes() !=
             mozilla::Span<const char>("self", strlen("self")) ||
@@ -6669,8 +6669,8 @@ static bool ValidateAccessors(Decoder& d, const ComponentName& name,
                               const ComponentFuncType& funcType,
                               const HasFunc& hasItemWithName,
                               const GetFunc& getItemByName) {
-  bool isMethod = name.attributes.contains(ComponentNameAttribute::Method);
-  if (name.attributes.contains(ComponentNameAttribute::Get)) {
+  bool isMethod = name.annotations.contains(ComponentNameAnnotation::Method);
+  if (name.annotations.contains(ComponentNameAnnotation::Get)) {
     // [get] must have no parameters (except "self" for [method])
     if (funcType.paramTypes.length() != (isMethod ? 1 : 0)) {
       return d.failf("getter \"%.*s\" must have no parameters%s",
@@ -6685,7 +6685,7 @@ static bool ValidateAccessors(Decoder& d, const ComponentName& name,
       return d.failf("getter \"%.*s\" must return a value",
                      ComponentName_Printf(name.name));
     }
-  } else if (name.attributes.contains(ComponentNameAttribute::Set)) {
+  } else if (name.annotations.contains(ComponentNameAnnotation::Set)) {
     // [set] must be preceded by a matching getter
     CacheableName getterName;
     if (!name.getterForSetter(&getterName)) {
@@ -6736,7 +6736,7 @@ static bool ValidateComponentNameAnnotations(
     Decoder& d, const ComponentName& name,
     const ComponentExternDesc& externDesc, const HasFunc& hasItemWithName,
     const GetFunc& getItemByName) {
-  if (name.attributes.isEmpty()) {
+  if (name.annotations.isEmpty()) {
     return true;
   }
 

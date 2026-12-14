@@ -94,9 +94,9 @@ bool wasm::CanonicalizeName(mozilla::Span<const char> name,
     }
   }
 
-  // Step 3: Strip all attributes from the name besides [constructor] and [set].
-  // This is always a trim from the beginning since [constructor] must appear
-  // solo and [set] must appear second.
+  // Step 3: Strip all annotations from the name besides [constructor] and
+  // [set]. This is always a trim from the beginning since [constructor] must
+  // appear solo and [set] must appear second.
   if (buf[0] == '[') {
     intptr_t newStartIndex = 0;
     if (buf[1] == 'm') {
@@ -115,20 +115,20 @@ bool wasm::CanonicalizeName(mozilla::Span<const char> name,
 }
 
 bool ComponentName::getterForSetter(CacheableName* out) const {
-  MOZ_RELEASE_ASSERT(attributes.contains(ComponentNameAttribute::Set));
+  MOZ_RELEASE_ASSERT(annotations.contains(ComponentNameAnnotation::Set));
 
   UTF8Bytes b;
 
-  // Append other attributes
-  if (attributes.contains(ComponentNameAttribute::Constructor) &&
+  // Append other annotations
+  if (annotations.contains(ComponentNameAnnotation::Constructor) &&
       !b.append("[constructor]", strlen("[constructor]"))) {
     return false;
   }
-  if (attributes.contains(ComponentNameAttribute::Method) &&
+  if (annotations.contains(ComponentNameAnnotation::Method) &&
       !b.append("[method]", strlen("[method]"))) {
     return false;
   }
-  if (attributes.contains(ComponentNameAttribute::Static) &&
+  if (annotations.contains(ComponentNameAnnotation::Static) &&
       !b.append("[static]", strlen("[static]"))) {
     return false;
   }
@@ -139,8 +139,8 @@ bool ComponentName::getterForSetter(CacheableName* out) const {
   }
 
   // Append the rest of the name
-  if (!b.append(name.utf8Bytes().data() + attributesLength,
-                name.utf8Bytes().size() - attributesLength)) {
+  if (!b.append(name.utf8Bytes().data() + annotationsLength,
+                name.utf8Bytes().size() - annotationsLength)) {
     return false;
   }
 
@@ -243,8 +243,8 @@ static mozilla::Span<const char> ComponentLabelOf(const ComponentName& name) {
 
   // If this is a method or static, skip the 'resource.' to get to the member
   // name.
-  if (name.attributes.contains(ComponentNameAttribute::Method) ||
-      name.attributes.contains(ComponentNameAttribute::Static)) {
+  if (name.annotations.contains(ComponentNameAnnotation::Method) ||
+      name.annotations.contains(ComponentNameAnnotation::Static)) {
     size_t dot = 0;
     while (label[dot] != '.') {
       dot++;
@@ -1790,7 +1790,7 @@ bool ComponentInstance::readImports(JSContext* cx,
   for (size_t i = 0; i < component_->imports().length(); i++) {
     const ComponentImport& imp = component_->imports()[i];
     const ComponentExternDesc& desc = imp.externDesc();
-    ComponentNameAttributes attrs = imp.name().attributes;
+    ComponentNameAnnotations annots = imp.name().annotations;
 
     if (desc.sort() == ComponentSort::Type) {
       if (!desc.asType().isAnyResource()) {
@@ -1802,9 +1802,9 @@ bool ComponentInstance::readImports(JSContext* cx,
 
     // Validation only allows importing types and functions.
     MOZ_RELEASE_ASSERT(desc.sort() == ComponentSort::Func);
-    if (attrs.contains(ComponentNameAttribute::Constructor) ||
-        attrs.contains(ComponentNameAttribute::Method) ||
-        attrs.contains(ComponentNameAttribute::Static)) {
+    if (annots.contains(ComponentNameAnnotation::Constructor) ||
+        annots.contains(ComponentNameAnnotation::Method) ||
+        annots.contains(ComponentNameAnnotation::Static)) {
       JS_ReportErrorASCII(cx,
                           "resource function imports are not supported yet");
       return false;
@@ -1817,8 +1817,8 @@ bool ComponentInstance::readImports(JSContext* cx,
     RootedId nameId(cx, AtomToId(name));
 
     RootedValue value(cx);
-    bool isGetter = attrs.contains(ComponentNameAttribute::Get);
-    if (isGetter || attrs.contains(ComponentNameAttribute::Set)) {
+    bool isGetter = annots.contains(ComponentNameAnnotation::Get);
+    if (isGetter || annots.contains(ComponentNameAnnotation::Set)) {
       if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
         return false;
       }
@@ -2200,7 +2200,7 @@ bool ComponentInstance::createLiftedFunction(
 bool ComponentInstance::createExportsObject(
     JSContext* cx, ComponentInstantiation& instantiation,
     MutableHandleObject exportsObj) {
-  using Attr = ComponentNameAttribute;
+  using Annot = ComponentNameAnnotation;
 
   exportsObj.set(NewPlainObjectWithProto(cx, nullptr));
   if (!exportsObj) {
@@ -2208,13 +2208,13 @@ bool ComponentInstance::createExportsObject(
   }
 
   for (const ComponentExport& exp : component_->exports()) {
-    ComponentNameAttributes attrs = exp.name().attributes;
-    if (attrs.contains(Attr::Constructor) || attrs.contains(Attr::Method) ||
-        attrs.contains(Attr::Static)) {
+    ComponentNameAnnotations annots = exp.name().annotations;
+    if (annots.contains(Annot::Constructor) || annots.contains(Annot::Method) ||
+        annots.contains(Annot::Static)) {
       // TODO(wasm-cm): These belong on guest resource classes.
       continue;
     }
-    if (attrs.contains(Attr::Get) || attrs.contains(Attr::Set)) {
+    if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
       JS_ReportErrorASCII(cx, "accessor exports are not supported yet");
       return false;
     }
