@@ -145,6 +145,7 @@ struct ComponentVariantCase;
 struct ComponentResultType;
 struct ComponentFuncType;
 class ComponentResourceType;
+class ComponentInstanceType;
 using ComponentTypeVector =
     mozilla::Vector<ComponentType, 0, SystemAllocPolicy>;
 using ComponentRecordFieldVector =
@@ -193,6 +194,7 @@ class ComponentType {
   static bool func(ComponentFuncType&& inner, ComponentType* type);
   static bool resource(ComponentResourceType&& inner, ComponentType* type);
   static bool subResource(ComponentType* type);
+  static bool instance(ComponentInstanceType&& inner, ComponentType* type);
 
   ComponentTypeKind kind() const { return kind_; }
   RefPtr<ComponentTypeDef> typeDef() const { return typeDef_; }
@@ -211,6 +213,7 @@ class ComponentType {
   ComponentType asBorrow() const;
   const ComponentFuncType& asFunc() const;
   const ComponentResourceType& asResource() const;
+  const ComponentInstanceType& asInstance() const;
 
   // Whether the type is any kind of resource type (defined or `(sub resource)`)
   bool isAnyResource() const {
@@ -460,10 +463,35 @@ class ComponentExternDesc {
 
 static_assert(std::is_default_constructible_v<ComponentExternDesc>);
 
-using ComponentTypeSchema = mozilla::Variant<
-    mozilla::Nothing, ComponentType, ComponentRecordFieldVector,
-    ComponentVariantCaseVector, ComponentTypeVector, CacheableNameVector,
-    ComponentResultType, ComponentFuncType, ComponentResourceType>;
+struct ComponentInstanceTypeExport {
+  ComponentName name;
+  ComponentExternDesc desc;
+};
+
+using ComponentInstanceTypeExportVector =
+    mozilla::Vector<ComponentInstanceTypeExport, 0, SystemAllocPolicy>;
+
+class ComponentInstanceType {
+  ComponentInstanceTypeExportVector exports_;
+
+ public:
+  // Adds an export, whose name must be strongly-unique among the exports.
+  [[nodiscard]] bool addExport(ComponentName&& name,
+                               ComponentExternDesc&& desc);
+
+  // The exports, in declaration order.
+  const ComponentInstanceTypeExportVector& exports() const { return exports_; }
+  // The export named `name`, or null if there is none.
+  mozilla::Maybe<const ComponentInstanceTypeExport&> findExport(
+      mozilla::Span<const char> name) const;
+};
+
+using ComponentTypeSchema =
+    mozilla::Variant<mozilla::Nothing, ComponentType,
+                     ComponentRecordFieldVector, ComponentVariantCaseVector,
+                     ComponentTypeVector, CacheableNameVector,
+                     ComponentResultType, ComponentFuncType,
+                     ComponentResourceType, ComponentInstanceType>;
 
 class ComponentTypeDef : public AtomicRefCounted<ComponentTypeDef> {
   ComponentTypeSchema schema_;

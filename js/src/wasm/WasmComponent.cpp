@@ -452,6 +452,34 @@ bool ComponentType::subResource(ComponentType* type) {
   return true;
 }
 
+bool ComponentType::instance(ComponentInstanceType&& inner,
+                             ComponentType* type) {
+  ComponentTypeDef* def =
+      js_new<ComponentTypeDef>(ComponentTypeSchema(std::move(inner)));
+  if (!def) {
+    return false;
+  }
+  *type = ComponentType(ComponentTypeKind::Instance, def);
+  return true;
+}
+
+bool ComponentInstanceType::addExport(ComponentName&& name,
+                                      ComponentExternDesc&& desc) {
+  return exports_.append(
+      ComponentInstanceTypeExport{std::move(name), std::move(desc)});
+}
+
+mozilla::Maybe<const ComponentInstanceTypeExport&>
+ComponentInstanceType::findExport(mozilla::Span<const char> name) const {
+  // TODO(wasm-cm): Get rid of this linear lookup.
+  for (const ComponentInstanceTypeExport& exp : exports_) {
+    if (exp.name == name) {
+      return mozilla::SomeRef(exp);
+    }
+  }
+  return mozilla::Nothing();
+}
+
 const ComponentRecordFieldVector& ComponentType::asRecord() const {
   MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Record);
   return typeDef_->schema().as<ComponentRecordFieldVector>();
@@ -522,6 +550,11 @@ const ComponentFuncType& ComponentType::asFunc() const {
 const ComponentResourceType& ComponentType::asResource() const {
   MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Resource);
   return typeDef_->schema().as<ComponentResourceType>();
+}
+
+const ComponentInstanceType& ComponentType::asInstance() const {
+  MOZ_RELEASE_ASSERT(kind() == ComponentTypeKind::Instance);
+  return typeDef_->schema().as<ComponentInstanceType>();
 }
 
 bool ComponentType::structurallyEqual(const ComponentType& a,
@@ -633,6 +666,11 @@ bool ComponentTypeDef::structurallyEqual(const ComponentTypeDef& a,
         // they point at the same ComponentTypeDef (by pointer equality), but
         // this method has no concept of that.
         return false;
+      },
+      [&](const ComponentInstanceType& a) {
+        // TODO(wasm-cm): Canonicalize instance types if they do not contain
+        // resource types, and implement subtyping.
+        return false;
       });
 }
 
@@ -722,9 +760,14 @@ HashNumber ComponentTypeHasher::hash(const ComponentType& t) {
       }
       hash = AddMaybeComponentTypeToHash(hash, ft.resultType);
     } break;
+    case ComponentTypeKind::Instance: {
+      // TODO(wasm-cm): Hash instance types when we implement canonicalization.
+      // This is tricky because instance type equality allows for export decls
+      // to be reordered.
+      break;
+    }
     case ComponentTypeKind::Component:
-    case ComponentTypeKind::Instance:
-      // TODO(wasm-cm): Component and instance types not yet implemented
+      // TODO(wasm-cm): Component types not yet implemented
       MOZ_CRASH();
     default:
       MOZ_CRASH("should have been excluded from hashing");
@@ -766,6 +809,13 @@ bool ComponentCanonicalTypeSet::canonicalize(const ComponentType& type,
   // Resource types retain their uniqueness by skipping canonicalization.
   if (type.kind() == ComponentTypeKind::Resource ||
       type.kind() == ComponentTypeKind::SubResource) {
+    *canonicalized = type;
+    return true;
+  }
+
+  // TODO(wasm-cm): Canonicalize instance types if they do not contain resource
+  // types, and implement subtyping.
+  if (type.kind() == ComponentTypeKind::Instance) {
     *canonicalized = type;
     return true;
   }

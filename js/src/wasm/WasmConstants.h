@@ -1256,6 +1256,7 @@ static const uint32_t MaxComponentCoreMemories = MaxMemories;
 static const uint32_t MaxComponentCoreGlobals = MaxGlobals;
 static const uint32_t MaxComponentCoreTags = MaxTags;
 static const uint32_t MaxComponentTypes = 1000000;
+static const uint32_t MaxComponentTypeDepth = 1000;
 static const uint32_t MaxComponentImports = 1000000;
 static const uint32_t MaxComponentExports = 1000000;
 static const uint32_t MaxComponentFuncs = 1000000;
