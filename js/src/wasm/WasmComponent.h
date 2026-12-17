@@ -429,6 +429,11 @@ class ComponentExternDesc {
   static ComponentExternDesc type(ComponentType&& type) {
     return ComponentExternDesc(ComponentSort::Type, std::move(type));
   }
+  static ComponentExternDesc instance(ComponentType&& instanceType) {
+    MOZ_ASSERT(instanceType.kind() == ComponentTypeKind::Instance);
+    return ComponentExternDesc(ComponentSort::Instance,
+                               std::move(instanceType));
+  }
   static ComponentExternDesc coreModule(uint32_t coreModuleIndex) {
     return ComponentExternDesc(coreModuleIndex);
   }
@@ -441,6 +446,10 @@ class ComponentExternDesc {
   }
   ComponentType asType() const {
     MOZ_RELEASE_ASSERT(sort() == ComponentSort::Type);
+    return type_;
+  }
+  ComponentType asInstance() const {
+    MOZ_RELEASE_ASSERT(sort() == ComponentSort::Instance);
     return type_;
   }
   uint32_t asCoreModule() const {
@@ -772,8 +781,9 @@ enum class ComponentAliasKind : uint8_t {
 // component to fetch an item from.
 //
 // The second field, itemIndex_, is simply a uint32_t item index like you'd find
-// anywhere else. For core export aliases, which refer to their item by name, it
-// is instead an index into the component's list of core export alias names.
+// anywhere else. For core or component export aliases, which refer to their
+// item by name, it is instead an index into the component's list of
+// export alias names.
 class ComponentItem {
   uint32_t whatAndWhere_;
   uint32_t itemIndex_;
@@ -877,6 +887,7 @@ class ComponentItem {
 // TODO(wasm-cm): Add static asserts for MaxComponents and
 // MaxComponentNestingDepth or whatever, eventually
 static_assert(MaxComponentCoreInstances <= ComponentItem::AliasInstanceMask);
+static_assert(MaxComponentInstances <= ComponentItem::AliasInstanceMask);
 
 struct ComponentItemHasher {
   using Lookup = ComponentItem;
@@ -1027,9 +1038,9 @@ class Component : public JS::WasmComponent {
   ItemVector coreModules_;
   ItemVector coreInstances_;
 
-  // The export names of all core export aliases, indexed by the alias's
-  // ComponentItem::itemIndex().
-  CacheableNameVector coreExportAliasNames_;
+  // The export names of all export aliases, of component and core instances,
+  // indexed by the alias's ComponentItem::itemIndex().
+  CacheableNameVector exportAliasNames_;
 
   template <typename T>
   bool addDefinedItem(
@@ -1047,9 +1058,24 @@ class Component : public JS::WasmComponent {
     return const_cast<ItemVector&>(std::as_const(*this).coreIndexSpace(sort));
   }
 
+  // Appends an export alias to `indexSpace`, storing its name in
+  // exportAliasNames_.
+  [[nodiscard]] bool appendExportAlias(ComponentAliasKind kind,
+                                       ComponentSort sort,
+                                       uint32_t instanceIndex,
+                                       CacheableName&& name,
+                                       ItemVector& indexSpace) {
+    ComponentItem item = ComponentItem::alias(kind, sort, instanceIndex,
+                                              exportAliasNames_.length());
+    return exportAliasNames_.append(std::move(name)) && indexSpace.append(item);
+  }
+
   // Maps an index in the core module index space to an index in
   // definedCoreModules_.
   uint32_t definedCoreModuleIndex(uint32_t modIndex) const;
+
+  // Gets the extern desc of a component export alias from its instance's type.
+  const ComponentExternDesc& getExportAliasDesc(ComponentItem alias) const;
 
   // Gets the type of a core export alias from its instance's type.
   const CoreExternType& getCoreExportAliasType(
@@ -1086,7 +1112,16 @@ class Component : public JS::WasmComponent {
   }
 
   // TODO(wasm-cm): Functions for components
-  // TODO(wasm-cm): Functions for component instances
+
+  const ItemVector& instances() const { return instances_; }
+  // Gets the type of a component instance. It is always safe to call
+  // `.asInstance()` on the result.
+  ComponentType getTypeForInstance(uint32_t instanceIndex) const;
+
+  // Adds an alias of a component instance's export (a func, type, or
+  // instance) to the index space for its sort.
+  [[nodiscard]] bool addExportAlias(ComponentSort sort, uint32_t instanceIndex,
+                                    CacheableName&& name);
 
   const ItemVector& coreFuncs() const { return coreFuncs_; }
   const ComponentCoreFuncDesc& definedCoreFunc(uint32_t definedIndex) const {
@@ -1119,19 +1154,16 @@ class Component : public JS::WasmComponent {
   [[nodiscard]] bool addCoreExportAlias(ComponentSort sort,
                                         uint32_t instanceIndex,
                                         CacheableName&& name) {
-    // Store name into coreExportAliasNames_, and build an alias
-    // ComponentItem where the itemIndex is an index into that list.
-    ComponentItem item =
-        ComponentItem::alias(ComponentAliasKind::CoreExport, sort,
-                             instanceIndex, coreExportAliasNames_.length());
-    return coreExportAliasNames_.append(std::move(name)) &&
-           mutableCoreIndexSpace(sort).append(item);
+    return appendExportAlias(ComponentAliasKind::CoreExport, sort,
+                             instanceIndex, std::move(name),
+                             mutableCoreIndexSpace(sort));
   }
 
-  // Gets the export name of a core export alias.
-  const CacheableName& coreExportAliasName(ComponentItem alias) const {
-    MOZ_RELEASE_ASSERT(alias.aliasKind() == ComponentAliasKind::CoreExport);
-    return coreExportAliasNames_[alias.itemIndex()];
+  // Gets the export name of a component or core export alias.
+  const CacheableName& exportAliasName(ComponentItem alias) const {
+    MOZ_RELEASE_ASSERT(alias.aliasKind() == ComponentAliasKind::Export ||
+                       alias.aliasKind() == ComponentAliasKind::CoreExport);
+    return exportAliasNames_[alias.itemIndex()];
   }
 
   const ItemVector& coreModules() const { return coreModules_; }
@@ -1209,11 +1241,23 @@ struct ComponentCanonOptValues;
 // being instantiated. This lives on the stack during ComponentInstance::init.
 struct MOZ_STACK_CLASS ComponentInstantiation {
   explicit ComponentInstantiation(JSContext* cx)
-      : importValues(cx), loweredFuncs(cx) {}
+      : importValues(cx), instanceValues(cx), loweredFuncs(cx) {}
 
-  // The value read for each import, as readImport reads it. Indices
-  // correspond 1:1 with Component::imports().
+  // The value read for each import, as readImport reads it. This is cached
+  // to ensure that all imports are read only once, even when lazily accessed
+  // below.
+  //
+  // Indices correspond 1:1 with Component::imports().
   JS::RootedVector<JSObject*> importValues;
+
+  // The value for each component instance that is either imported or projected
+  // via an export alias. This is lazily built upon request and cached for fast
+  // access.
+  //
+  // TODO(wasm-cm): Support component instance definitions.
+  //
+  // Indices correspond 1:1 with Component::instances().
+  JS::RootedVector<JSObject*> instanceValues;
 
   // The function for each core func defined by (canon lower), created when it
   // is first used, so that every use gets the same function.
@@ -1270,6 +1314,17 @@ class ComponentInstance {
                                 const ComponentName& name,
                                 const ComponentExternDesc& desc,
                                 MutableHandleObject result);
+  // Gets the imported value for an item, following export aliases if they lead
+  // to an import.
+  [[nodiscard]] bool getImportedValue(JSContext* cx,
+                                      ComponentInstantiation& instantiation,
+                                      ComponentItem item,
+                                      MutableHandleObject result);
+  // Get or lazily resolve the value of a component instance.
+  [[nodiscard]] bool getInstanceValue(JSContext* cx,
+                                      ComponentInstantiation& instantiation,
+                                      uint32_t instanceIndex,
+                                      MutableHandleObject result);
 
   // Gets the JS value of a core func, table, memory, global, or tag in the
   // component's index spaces.

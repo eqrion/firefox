@@ -1534,7 +1534,7 @@ ComponentType Component::getType(uint32_t typeIndex) const {
     case ComponentItem::ItemKind::Export:
       return exports_[item.itemIndex()].externDesc().asType();
     case ComponentItem::ItemKind::Alias:
-      MOZ_CRASH("should be impossible for now");
+      return getExportAliasDesc(item).asType();
     default:
       MOZ_CRASH();
   }
@@ -1574,10 +1574,53 @@ ComponentType Component::getTypeForFunc(uint32_t funcIndex) const {
     case ComponentItem::ItemKind::Export:
       return exports_[item.itemIndex()].externDesc().asFunc();
     case ComponentItem::ItemKind::Alias:
-      MOZ_CRASH("should be impossible for now");
+      return getExportAliasDesc(item).asFunc();
     default:
       MOZ_CRASH();
   }
+}
+
+ComponentType Component::getTypeForInstance(uint32_t instanceIndex) const {
+  ComponentItem item = instances_[instanceIndex];
+  MOZ_ASSERT(item.sort() == ComponentSort::Instance);
+  switch (item.kind()) {
+    case ComponentItem::ItemKind::Import:
+      return imports_[item.itemIndex()].externDesc().asInstance();
+    case ComponentItem::ItemKind::Alias:
+      return getExportAliasDesc(item).asInstance();
+    default:
+      // TODO(wasm-cm): Defined and exported instances
+      MOZ_CRASH();
+  }
+}
+
+const ComponentExternDesc& Component::getExportAliasDesc(
+    ComponentItem alias) const {
+  MOZ_RELEASE_ASSERT(alias.aliasKind() == ComponentAliasKind::Export);
+  ComponentType instanceType = getTypeForInstance(alias.aliasInstanceIndex());
+  return instanceType.asInstance()
+      .findExport(exportAliasName(alias).utf8Bytes())
+      ->desc;
+}
+
+bool Component::addExportAlias(ComponentSort sort, uint32_t instanceIndex,
+                               CacheableName&& name) {
+  ItemVector* indexSpace;
+  switch (sort) {
+    case ComponentSort::Func:
+      indexSpace = &funcs_;
+      break;
+    case ComponentSort::Type:
+      indexSpace = &types_;
+      break;
+    case ComponentSort::Instance:
+      indexSpace = &instances_;
+      break;
+    default:
+      MOZ_CRASH();
+  }
+  return appendExportAlias(ComponentAliasKind::Export, sort, instanceIndex,
+                           std::move(name), *indexSpace);
 }
 
 const TypeDef& Component::getTypeForCoreFunc(uint32_t coreFuncIndex) const {
@@ -1625,7 +1668,7 @@ const CoreExternType& Component::getCoreExportAliasType(
   MOZ_RELEASE_ASSERT(item.aliasKind() == ComponentAliasKind::CoreExport);
   return *getCoreInstance(item.aliasInstanceIndex())
               .type()
-              .getExport(coreExportAliasName(item));
+              .getExport(exportAliasName(item));
 }
 
 const Component::ItemVector& Component::coreIndexSpace(
@@ -1710,8 +1753,9 @@ ComponentItem Component::resolveSortIndex(ComponentSortIndex sortIndex) const {
       return funcs_[sortIndex.index];
     case ComponentSort::Type:
       return types_[sortIndex.index];
-    case ComponentSort::Component:
     case ComponentSort::Instance:
+      return instances_[sortIndex.index];
+    case ComponentSort::Component:
       // TODO(wasm-cm): Nested components
       MOZ_CRASH();
 
@@ -1862,45 +1906,123 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
                                    const ComponentExternDesc& desc,
                                    MutableHandleObject result) {
   using Annot = ComponentNameAnnotation;
-  ComponentNameAnnotations annots = name.annotations;
+
+  // This can recurse if there are nested instances.
+  AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return false;
+  }
+
   result.set(nullptr);
-
-  if (desc.sort() == ComponentSort::Type) {
-    if (!desc.asType().isAnyResource()) {
-      return true;
-    }
-    JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
-    return false;
-  }
-  // Validation only allows importing types and functions.
-  MOZ_RELEASE_ASSERT(desc.sort() == ComponentSort::Func);
-
-  if (annots.contains(Annot::Constructor) || annots.contains(Annot::Method) ||
-      annots.contains(Annot::Static)) {
-    JS_ReportErrorASCII(cx, "resource function imports are not supported yet");
-    return false;
-  }
 
   Rooted<JSAtom*> jsName(cx, ComponentJSName(cx, name, /*isType=*/false));
   if (!jsName) {
     return false;
   }
   RootedId nameId(cx, AtomToId(jsName));
-
   RootedValue value(cx);
-  bool isGetter = annots.contains(Annot::Get);
-  if (isGetter || annots.contains(Annot::Set)) {
-    if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
+
+  switch (desc.sort()) {
+    case js::wasm::ComponentSort::Type: {
+      // Non-resource type imports are structural and don't need anything
+      // provided.
+      if (!desc.asType().isAnyResource()) {
+        return true;
+      }
+
+      JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
       return false;
     }
-  } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
-    return false;
-  }
+    case ComponentSort::Instance: {
+      if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
+        return false;
+      }
 
-  if (IsCallable(value)) {
-    result.set(&value.toObject());
+      // Instance imports must be an object.
+      if (!value.isObject()) {
+        UniqueChars nameChars = AtomToPrintableString(cx, jsName);
+        if (nameChars) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_BAD_IMPORT_TYPE, nameChars.get(),
+                                   "Object");
+        }
+        return false;
+      }
+
+      // Read the instance type's exports from the provided value and write them
+      // to a 'validated' instance object that is keyed by their component-level
+      // export names (which are strongly-unique and untouched by camelCase or
+      // external-id). Export aliases read from these objects.
+      RootedObject importedInstanceObj(cx, &value.toObject());
+      RootedObject validatedInstanceObj(cx,
+                                        NewPlainObjectWithProto(cx, nullptr));
+      if (!validatedInstanceObj) {
+        return false;
+      }
+
+      RootedObject exportObj(cx);
+      RootedValue exportValue(cx);
+      RootedId exportId(cx);
+      for (const ComponentInstanceTypeExport& exp :
+           desc.asInstance().asInstance().exports()) {
+        // Get the instance's exported value by doing "read the import" on the
+        // imported instance.
+        if (!readImport(cx, importedInstanceObj, exp.name, exp.desc,
+                        &exportObj)) {
+          return false;
+        }
+
+        // If the export is a type, then that is either:
+        //   1. A structural type: ignore.
+        //   2. A resource type: not supported yet.
+        if (exp.desc.sort() == ComponentSort::Type) {
+          continue;
+        }
+
+        // Store the export using the literal component name (e.g.
+        // '[method]R.method') which is guaranteed to be unique. Using JSName
+        // applies 'external-id' which can lead to collisions.
+        JSAtom* exportName = exp.name.name.toAtom(cx);
+        if (!exportName) {
+          return false;
+        }
+        exportId = AtomToId(exportName);
+        exportValue = ObjectOrNullValue(exportObj);
+        if (!DefineDataProperty(cx, validatedInstanceObj, exportId,
+                                exportValue)) {
+          return false;
+        }
+      }
+      result.set(validatedInstanceObj);
+      return true;
+    }
+    case ComponentSort::Func: {
+      ComponentNameAnnotations annots = name.annotations;
+      if (annots.contains(Annot::Constructor) ||
+          annots.contains(Annot::Method) || annots.contains(Annot::Static)) {
+        JS_ReportErrorASCII(cx,
+                            "resource function imports are not supported yet");
+        return false;
+      }
+
+      bool isGetter = annots.contains(Annot::Get);
+      if (isGetter || annots.contains(Annot::Set)) {
+        if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
+          return false;
+        }
+      } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
+        return false;
+      }
+
+      if (IsCallable(value)) {
+        result.set(&value.toObject());
+      }
+      return true;
+    }
+    default: {
+      MOZ_CRASH("NYI");
+    }
   }
-  return true;
 }
 
 // Gets a named property from a plain object. The actual GetProperty call is
@@ -1914,6 +2036,68 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
   }
   RootedId id(cx, AtomToId(atom));
   MOZ_RELEASE_ASSERT(JS_GetPropertyById(cx, obj, id, exportVal));
+  return true;
+}
+
+bool ComponentInstance::getImportedValue(JSContext* cx,
+                                         ComponentInstantiation& instantiation,
+                                         ComponentItem item,
+                                         MutableHandleObject result) {
+  // If the item is a direct import, then we're done.
+  if (item.kind() == ComponentItem::ItemKind::Import) {
+    result.set(instantiation.importValues[item.itemIndex()]);
+    return true;
+  }
+
+  // Otherwise, follow an export alias to read from an imported instance.
+  MOZ_RELEASE_ASSERT(item.kind() == ComponentItem::ItemKind::Alias &&
+                     item.aliasKind() == ComponentAliasKind::Export);
+  RootedObject instance(cx);
+  if (!getInstanceValue(cx, instantiation, item.aliasInstanceIndex(),
+                        &instance)) {
+    return false;
+  }
+
+  // Get the export name this export alias used.
+  const CacheableName& exportName = component_->exportAliasName(item);
+
+  // Imported instances are converted to null-proto objects with keys equal to
+  // the literal component export name.
+  RootedValue value(cx);
+  if (!GetValidatedNamedPropertyFromObject(cx, instance, exportName, &value)) {
+    return false;
+  }
+  result.set(value.toObjectOrNull());
+  return true;
+}
+
+bool ComponentInstance::getInstanceValue(JSContext* cx,
+                                         ComponentInstantiation& instantiation,
+                                         uint32_t instanceIndex,
+                                         MutableHandleObject result) {
+  // This can recurse through getImportedValues below.
+  AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return false;
+  }
+
+  // If we have found this instance before, return it.
+  JS::RootedVector<JSObject*>& instanceValues = instantiation.instanceValues;
+  if (instanceValues[instanceIndex]) {
+    result.set(instanceValues[instanceIndex]);
+    return true;
+  }
+
+  // Otherwise, lazily find the imported instance.
+  // TODO(wasm-cm): Defined instances.
+  if (!getImportedValue(cx, instantiation,
+                        component_->instances()[instanceIndex], result)) {
+    return false;
+  }
+  MOZ_ASSERT(result);
+
+  // Memoize this for later.
+  instanceValues[instanceIndex].set(result);
   return true;
 }
 
@@ -2059,14 +2243,18 @@ bool ComponentInstance::getLoweredFunc(JSContext* cx,
 
   const TypeDef& coreFuncType = component_->getTypeForCoreFunc(coreFuncIndex);
   ComponentItem func = component_->funcs()[lowered.funcIndex];
-  if (func.kind() != ComponentItem::ItemKind::Import) {
+  if (func.kind() != ComponentItem::ItemKind::Import &&
+      func.kind() != ComponentItem::ItemKind::Alias) {
     // TODO(wasm-cm): Lowering a function lifted in this component needs an
     // adapter between two core functions. For now, it just traps.
     return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
   }
 
   // The JS-API links a function that traps for an import that isn't callable.
-  RootedObject hostCallable(cx, instantiation.importValues[func.itemIndex()]);
+  RootedObject hostCallable(cx);
+  if (!getImportedValue(cx, instantiation, func, &hostCallable)) {
+    return false;
+  }
   if (!hostCallable) {
     return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
   }
@@ -2112,7 +2300,7 @@ bool ComponentInstance::getCoreItemJSValue(
       RootedObject exportsObj(cx,
                               coreInstanceExports_[item.aliasInstanceIndex()]);
       return GetValidatedNamedPropertyFromObject(
-          cx, exportsObj, component_->coreExportAliasName(item), val);
+          cx, exportsObj, component_->exportAliasName(item), val);
     }
     default:
       MOZ_CRASH();
@@ -2208,7 +2396,8 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
     }
   }
 
-  if (!instantiation.loweredFuncs.resize(component_->coreFuncs().length())) {
+  if (!instantiation.instanceValues.resize(component_->instances().length()) ||
+      !instantiation.loweredFuncs.resize(component_->coreFuncs().length())) {
     ReportOutOfMemory(cx);
     return false;
   }

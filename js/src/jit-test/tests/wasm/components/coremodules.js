@@ -27,3 +27,11 @@ wasmValidateText(`
   )
 )
 `);
+
+// Exporting a core module adds to the core module index space, which is limited.
+wasmFailValidateText(`
+(component
+  ${"(core module)".repeat(100)}
+  (export "a" (core module 0))
+)
+`, /too many core modules/);
