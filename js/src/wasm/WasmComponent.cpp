@@ -1470,6 +1470,10 @@ bool Component::addImport(ComponentImport&& import) {
   ComponentSort sort = import.externDesc().sort();
   MOZ_ASSERT(ComponentSortValidForExternDesc(sort));
 
+  if (!addImportedRuntimeResourceTypes(import.externDesc())) {
+    return false;
+  }
+
   // Add import to imports vector
   uint32_t importIndex = imports_.length();
   if (!imports_.append(std::move(import))) {
@@ -1532,9 +1536,65 @@ const ComponentExport& Component::getExportByName(
   return exports_[p->value()];
 }
 
+bool Component::addRuntimeResourceType(const ComponentType& type) {
+  MOZ_ASSERT(type.isAnyResource());
+  RuntimeResourceTypeIndex rt(runtimeResourceTypes_.length());
+  return runtimeResourceTypes_.append(type) &&
+         runtimeResourceTypeIndices_.putNew(type.typeDef().get(), rt);
+}
+
+bool Component::aliasRuntimeResourceType(const ComponentType& alias,
+                                         const ComponentType& type) {
+  RuntimeResourceTypeIndex rt = runtimeResourceTypeIndex(type);
+  return runtimeResourceTypeIndices_.put(alias.typeDef().get(), rt);
+}
+
+RuntimeResourceTypeIndex Component::runtimeResourceTypeIndex(
+    const ComponentType& type) const {
+  auto p = runtimeResourceTypeIndices_.lookup(type.typeDef().get());
+  MOZ_RELEASE_ASSERT(p);
+  return p->value();
+}
+
+bool Component::addImportedRuntimeResourceTypes(
+    const ComponentExternDesc& desc) {
+  switch (desc.sort()) {
+    case ComponentSort::Type: {
+      // Check if this import is transitively equal to something we've already
+      // seen.
+      ComponentType type = desc.asType();
+      if (type.kind() != ComponentTypeKind::SubResource ||
+          runtimeResourceTypeIndices_.has(type.typeDef().get())) {
+        return true;
+      }
+      return addRuntimeResourceType(type);
+    }
+    case ComponentSort::Instance:
+      for (const ComponentInstanceTypeExport& exp :
+           desc.asInstance().asInstance().exports()) {
+        if (!addImportedRuntimeResourceTypes(exp.desc)) {
+          return false;
+        }
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
 bool Component::addExport(ComponentExport&& exp) {
   ComponentSort sort = exp.externDesc().sort();
   MOZ_ASSERT(ComponentSortValidForExternDesc(sort));
+
+  // A (sub resource) bound ascribed to an exported resource type is a new type,
+  // but is still the exported resource type at runtime.
+  if (sort == ComponentSort::Type) {
+    ComponentType type = exp.externDesc().asType();
+    if (type.kind() == ComponentTypeKind::SubResource &&
+        !aliasRuntimeResourceType(type, getType(exp.item().index))) {
+      return false;
+    }
+  }
 
   // Add export to exports vector
   uint32_t exportIndex = exports_.length();

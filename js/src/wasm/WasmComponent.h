@@ -16,6 +16,7 @@
 #  include "mozilla/Variant.h"
 #  include "mozilla/Vector.h"
 
+#  include "ds/TypedIndex.h"
 #  include "js/WasmComponent.h"
 #  include "wasm/WasmModule.h"
 
@@ -1023,6 +1024,17 @@ class ComponentExport {
   const ComponentExternDesc& externDesc() const { return externDesc_; }
 };
 
+// A component internal runtime type-id for use in the component's handle
+// table.
+//
+// This is what lifting and lowering check against, equivalent to `rt` in the
+// spec. It is not the same as ComponentType because several distinct
+// ComponentType's can map to the same internal runtime type-id, such as when
+// a defined resource type is exported multiple times with (sub resource)
+// ascribed.
+struct RuntimeResourceTypeIndexTag;
+using RuntimeResourceTypeIndex = TypedIndex<RuntimeResourceTypeIndexTag>;
+
 // TODO(wasm-cm): This type is enormous, but a lot of the storage is due to
 // containers like HashMap and Vector that aren't actually required once the
 // component is built and validated. It would probably be smart to split this
@@ -1045,6 +1057,10 @@ class Component : public JS::WasmComponent {
   using ItemVector = mozilla::Vector<ComponentItem, 0, SystemAllocPolicy>;
   using ImportExportMap = mozilla::HashMap<mozilla::Span<const char>, size_t,
                                            NameHasher, SystemAllocPolicy>;
+  using RuntimeResourceTypeIndexMap =
+      mozilla::HashMap<const ComponentTypeDef*, RuntimeResourceTypeIndex,
+                       mozilla::DefaultHasher<const ComponentTypeDef*>,
+                       SystemAllocPolicy>;
 
  private:
   CoreModuleVector definedCoreModules_;
@@ -1087,6 +1103,22 @@ class Component : public JS::WasmComponent {
 
   // The JS-API builtins enabled for imports.
   ComponentBuiltins builtins_;
+
+  // The resource types that the component imports or defines, without
+  // duplicates. Indexed by RuntimeResourceTypeIndex.
+  ComponentTypeVector runtimeResourceTypes_;
+  // The runtime resource type index of every resource type in the component.
+  RuntimeResourceTypeIndexMap runtimeResourceTypeIndices_;
+
+  // Adds a new runtime resource type for `type`.
+  [[nodiscard]] bool addRuntimeResourceType(const ComponentType& type);
+  // Gives `alias` the same runtime resource type as `type`.
+  [[nodiscard]] bool aliasRuntimeResourceType(const ComponentType& alias,
+                                              const ComponentType& type);
+  // Adds a runtime resource type for each (sub resource) that an import
+  // declares.
+  [[nodiscard]] bool addImportedRuntimeResourceTypes(
+      const ComponentExternDesc& desc);
 
   template <typename T>
   bool addDefinedItem(
@@ -1158,10 +1190,20 @@ class Component : public JS::WasmComponent {
   [[nodiscard]] bool addType(ComponentType&& type,
                              ComponentVisibility visibility) {
     MOZ_RELEASE_ASSERT(type.isValid());
+    if (type.kind() == ComponentTypeKind::Resource &&
+        !addRuntimeResourceType(type)) {
+      return false;
+    }
     return definedTypeVisibilities_.append(visibility) &&
            addDefinedItem(ComponentSort::Type, std::move(type), definedTypes_,
                           types_);
   }
+
+  const ComponentTypeVector& runtimeResourceTypes() const {
+    return runtimeResourceTypes_;
+  }
+  RuntimeResourceTypeIndex runtimeResourceTypeIndex(
+      const ComponentType& type) const;
 
   // TODO(wasm-cm): Functions for components
 
