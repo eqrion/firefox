@@ -1447,6 +1447,13 @@ class ComponentInstance {
 
   ComponentHandleTable handles_;
 
+  // The JS constructor that each imported resource type was read from, or null
+  // for defined resource types. Indexed by RuntimeResourceTypeIndex. We keep
+  // this after instantiation because we may need them for 'instanceof' checks.
+  using HostResourceCtorVector =
+      GCVector<HeapPtr<JSObject*>, 0, SystemAllocPolicy>;
+  HostResourceCtorVector hostResourceCtors_;
+
   // Only WasmComponentInstanceObject can call the private trace function.
   friend class js::WasmComponentInstanceObject;
   void tracePrivate(JSTracer* trc);
@@ -1457,6 +1464,9 @@ class ComponentInstance {
                                  HandleObject importObj);
 
   // The JS-API's "read an import" from `importObj`.
+  //
+  // `result` is null for a type, and for a function that should trap when it
+  // is called.
   [[nodiscard]] bool readImport(JSContext* cx, HandleObject importObj,
                                 const ComponentName& name,
                                 const ComponentExternDesc& desc,
@@ -1545,6 +1555,12 @@ class ComponentInstance {
   WasmGlobalObject* mayLeaveGlobal() const { return mayLeaveGlobal_; }
 
   ComponentHandleTable& handles() { return handles_; }
+
+  // The JS constructor of an imported resource type, or null for a resource
+  // type defined by the component.
+  JSObject* hostResourceCtor(RuntimeResourceTypeIndex rt) const {
+    return hostResourceCtors_[rt.index];
+  }
 
   // Gets the exports object of a core instance, or null if the index is out of
   // range.

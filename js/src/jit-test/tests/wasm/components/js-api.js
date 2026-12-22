@@ -257,11 +257,15 @@ for (const imports of [undefined, {}]) {
 // Bad imports reject instead of throwing.
 {
   const echoBytes = wasmTextToBinary(`(component (import "echo" (func)))`);
+  const typeBytes = wasmTextToBinary(`(component (import "r" (type (sub resource))))`);
   const echo = new WebAssembly.Component(echoBytes);
+  const type = new WebAssembly.Component(typeBytes);
   assertRejects(WebAssembly.instantiate(echoBytes), TypeError);
   assertRejects(WebAssembly.instantiate(echoBytes, 42), TypeError);
+  assertRejects(WebAssembly.instantiate(typeBytes, { r: 1 }), WebAssembly.LinkError);
   assertRejects(WebAssembly.instantiate(echo), TypeError);
   assertRejects(WebAssembly.instantiate(echo, 42), TypeError);
+  assertRejects(WebAssembly.instantiate(type, { r: null }), WebAssembly.LinkError);
 }
 
 // ComponentError

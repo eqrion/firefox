@@ -1980,6 +1980,7 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   coreInstanceExports_.trace(trc);
   TraceEdge(trc, &liftCallEnteredGuestGlobal_, "entered guest global");
   TraceEdge(trc, &mayLeaveGlobal_, "may leave global");
+  hostResourceCtors_.trace(trc);
 }
 
 bool ComponentInstance::liftCallEnteredGuest() const {
@@ -2138,6 +2139,17 @@ static bool NeedsImportsObject(const Component& component) {
   return false;
 }
 
+static bool ReportBadImportType(JSContext* cx, Handle<JSAtom*> name,
+                                const char* expected) {
+  UniqueChars nameChars = AtomToPrintableString(cx, name);
+  if (nameChars) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_IMPORT_TYPE, nameChars.get(),
+                             expected);
+  }
+  return false;
+}
+
 bool ComponentInstance::readImports(JSContext* cx,
                                     ComponentInstantiation& instantiation,
                                     HandleObject importObj) {
@@ -2148,7 +2160,8 @@ bool ComponentInstance::readImports(JSContext* cx,
   }
 
   JS::RootedVector<JSObject*>& importValues = instantiation.importValues;
-  if (!importValues.resize(component_->imports().length())) {
+  if (!importValues.resize(component_->imports().length()) ||
+      !hostResourceCtors_.resize(component_->runtimeResourceTypes().length())) {
     ReportOutOfMemory(cx);
     return false;
   }
@@ -2178,7 +2191,8 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
 
   result.set(nullptr);
 
-  Rooted<JSAtom*> jsName(cx, ComponentJSName(cx, name, /*isType=*/false));
+  Rooted<JSAtom*> jsName(
+      cx, ComponentJSName(cx, name, desc.sort() == ComponentSort::Type));
   if (!jsName) {
     return false;
   }
@@ -2189,36 +2203,52 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
     jsGlobalPath = JSGlobalBuiltinPath(*component_, name);
   }
 
+  // Reads the named value from `object`, or from the global for
+  // `wasm:js/global`.
+  auto readValue = [&](HandleObject object) {
+    if (jsGlobalPath) {
+      return ResolveJSGlobalBuiltin(cx, realm_->maybeGlobal(), *jsGlobalPath,
+                                    &value);
+    }
+    return GetProperty(cx, object, object, nameId, &value);
+  };
+
   switch (desc.sort()) {
     case js::wasm::ComponentSort::Type: {
-      // Non-resource type imports are structural and don't need anything
-      // provided.
-      if (!desc.asType().isAnyResource()) {
+      ComponentType type = desc.asType();
+
+      // Only read a type import if it's a resource type.
+      if (type.kind() != ComponentTypeKind::SubResource) {
+        return true;
+      }
+      RuntimeResourceTypeIndex rt = component_->runtimeResourceTypeIndex(type);
+
+      // Check if we've already read an import. This can happen with multiple
+      // type imports that are 'eq' bound.
+      if (hostResourceCtor(rt)) {
         return true;
       }
 
-      JS_ReportErrorASCII(cx, "resource type imports are not supported yet");
-      return false;
+      if (!readValue(importObj)) {
+        return false;
+      }
+
+      // This should be a callable constructor.
+      if (!IsCallable(value)) {
+        return ReportBadImportType(cx, jsName, "constructor");
+      }
+
+      hostResourceCtors_[rt.index] = &value.toObject();
+      return true;
     }
     case ComponentSort::Instance: {
-      if (jsGlobalPath) {
-        if (!ResolveJSGlobalBuiltin(cx, realm_->maybeGlobal(), *jsGlobalPath,
-                                    &value)) {
-          return false;
-        }
-      } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
+      if (!readValue(importObj)) {
         return false;
       }
 
       // Instance imports must be an object.
       if (!value.isObject()) {
-        UniqueChars nameChars = AtomToPrintableString(cx, jsName);
-        if (nameChars) {
-          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                   JSMSG_WASM_BAD_IMPORT_TYPE, nameChars.get(),
-                                   "Object");
-        }
-        return false;
+        return ReportBadImportType(cx, jsName, "Object");
       }
 
       // Read the instance type's exports from the provided value and write them
@@ -2244,9 +2274,8 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
           return false;
         }
 
-        // If the export is a type, then that is either:
-        //   1. A structural type: ignore.
-        //   2. A resource type: not supported yet.
+        // Type exports have no value: structural types need nothing, and
+        // resource types were recorded by "read the import" above.
         if (exp.desc.sort() == ComponentSort::Type) {
           continue;
         }
@@ -2278,16 +2307,11 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
       }
 
       bool isGetter = annots.contains(Annot::Get);
-      if (jsGlobalPath) {
-        if (!ResolveJSGlobalBuiltin(cx, realm_->maybeGlobal(), *jsGlobalPath,
-                                    &value)) {
-          return false;
-        }
-      } else if (isGetter || annots.contains(Annot::Set)) {
+      if (isGetter || annots.contains(Annot::Set)) {
         if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
           return false;
         }
-      } else if (!GetProperty(cx, importObj, importObj, nameId, &value)) {
+      } else if (!readValue(importObj)) {
         return false;
       }
 
