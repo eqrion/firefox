@@ -1556,6 +1556,14 @@ RuntimeResourceTypeIndex Component::runtimeResourceTypeIndex(
   return p->value();
 }
 
+RuntimeResourceTypeIndex Component::runtimeResourceTypeIndexForHandle(
+    const ComponentType& type) const {
+  // Unwrap the 'own' or 'borrow' and get the runtime type index of the
+  // resource type.
+  return runtimeResourceTypeIndex(
+      type.kind() == ComponentTypeKind::Own ? type.asOwn() : type.asBorrow());
+}
+
 bool Component::addImportedRuntimeResourceTypes(
     const ComponentExternDesc& desc) {
   switch (desc.sort()) {
@@ -1991,6 +1999,24 @@ bool ComponentInstance::liftCallEnteredGuest() const {
 void ComponentInstance::setLiftCallEnteredGuest(bool entered) {
   *static_cast<int32_t*>(liftCallEnteredGuestGlobal_->addressOfCell()) =
       entered;
+}
+
+void ComponentInstance::popCallScope() {
+  // When the scope is done, decrement the numLends for every handle that was
+  // lent out.
+  for (uint32_t index : callScopes_.back().lentHandles) {
+    ComponentResourceHandle* handle = handles_.get(index);
+    MOZ_ASSERT(handle && handle->numLends > 0);
+    handle->numLends--;
+  }
+
+  callScopes_.popBack();
+}
+
+void ComponentInstance::popCallScopesTo(size_t depth) {
+  while (callScopes_.length() > depth) {
+    popCallScope();
+  }
 }
 
 void ComponentResourceHandle::trace(JSTracer* trc) {

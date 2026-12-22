@@ -189,13 +189,24 @@ int32_t ComponentResourceRep(Instance* instance, void* selfRef,
 int64_t ComponentResourceDrop(Instance* instance, void* selfRef,
                               int32_t handleIndex, int32_t rtIndex);
 
-// ToComponentValue for an own, which brand checks the value, adds it to the
-// handle table and returns its index.
+// ToComponentValue for an own or borrow, which brand checks the value, adds it
+// to the handle table and returns its index.
 int32_t ComponentJSValueToResource(Instance* instance, void* selfRef,
-                                   void* valueRef, int32_t rtIndex);
-// ToJSValue for an own, which removes its handle from the handle table.
+                                   void* valueRef, int32_t rtIndex,
+                                   int32_t borrow);
+// ToJSValue for an own or borrow. An own is removed from the table, and a
+// borrow is lent to the current call.
 void* ComponentResourceToJSValue(Instance* instance, void* selfRef,
-                                 int32_t handleIndex, int32_t rtIndex);
+                                 int32_t handleIndex, int32_t rtIndex,
+                                 int32_t borrow);
+
+// Begins and ends a call to a lowered function has borrow params.
+int32_t ComponentPushCallScope(Instance* instance, void* selfRef);
+void ComponentPopCallScope(Instance* instance, void* selfRef);
+
+// Called during a lifted function to check that the component dropped all
+// handles that were borrowed to it.
+int32_t ComponentCheckBorrowsDropped(Instance* instance, void* selfRef);
 
 //////////////////////////////////////////////////////////////////////////////
 //

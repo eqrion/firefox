@@ -357,6 +357,9 @@
 # void
 
 - ret: Void
+  args: [General, General]
+
+- ret: Void
   args: [General, Int32]
 
 - ret: Void

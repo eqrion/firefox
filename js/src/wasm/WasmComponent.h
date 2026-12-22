@@ -1204,6 +1204,8 @@ class Component : public JS::WasmComponent {
   }
   RuntimeResourceTypeIndex runtimeResourceTypeIndex(
       const ComponentType& type) const;
+  RuntimeResourceTypeIndex runtimeResourceTypeIndexForHandle(
+      const ComponentType& type) const;
 
   // TODO(wasm-cm): Functions for components
 
@@ -1332,10 +1334,41 @@ using SharedComponent = RefPtr<const Component>;
 
 struct ComponentCanonOptValues;
 
+using LentHandleVector = mozilla::Vector<uint32_t, 0, SystemAllocPolicy>;
+
+// The borrowed handles of a call into or out of a component. This is the
+// spec 'borrow_scope'.
+//
+// A call into a component tracks the 'numBorrows' given to it. Each handle
+// table entry for a borrow track its scope by index. When dropped, it
+// decrements the 'numBorrows'. Upon return, the function checks that all were
+// dropped.
+//
+// A call out of a component tracks the 'lentHandles' it gave. It must not
+// drop any of these handle until the call is finished.
+struct ComponentCallScope {
+  // The number of borrowed handles that a call into the instance has given it,
+  // and that it hasn't dropped yet.
+  uint32_t numBorrows = 0;
+
+  // The handles that a component has lent to a call out of it.
+  LentHandleVector lentHandles;
+};
+
 // A handle in a component instance's handle table.
 struct ComponentResourceHandle {
   // The resource type of the handle, or Nothing for a free slot of the table.
   mozilla::Maybe<RuntimeResourceTypeIndex> rt;
+  // Whether this is an own handle or else a borrow.
+  bool own = false;
+  // The number of times this handle has been lent as a param out of a
+  // component. Used to ensure the component doesn't drop it while it has
+  // been lent.
+  uint32_t numLends = 0;
+  // For a borrow passed as param into a component, the index in
+  // ComponentInstance::callScopes_ it is from. Used to ensure the component
+  // drops all borrows when it returns.
+  uint32_t borrowScope = 0;
   // The representation of a resource whose type the component defines.
   int32_t rep = 0;
   // The JS value of a resource whose type the component imports.
@@ -1450,6 +1483,13 @@ class ComponentInstance {
   HeapPtr<WasmGlobalObject*> mayLeaveGlobal_;
 
   ComponentHandleTable handles_;
+
+  // The calls into and out of this instance that are in progress, innermost
+  // last. Calls out of an instance only have a scope if they are passed
+  // borrows.
+  using CallScopeVector =
+      mozilla::Vector<ComponentCallScope, 0, SystemAllocPolicy>;
+  CallScopeVector callScopes_;
 
   // The JS constructor that each imported resource type was read from, or null
   // for defined resource types. Indexed by RuntimeResourceTypeIndex. We keep
@@ -1567,6 +1607,16 @@ class ComponentInstance {
   JSObject* hostResourceCtor(RuntimeResourceTypeIndex rt) const {
     return hostResourceCtors_[rt.index];
   }
+
+  size_t callScopeDepth() const { return callScopes_.length(); }
+  ComponentCallScope& callScope(size_t index) { return callScopes_[index]; }
+  ComponentCallScope& currentCallScope() { return callScopes_.back(); }
+  [[nodiscard]] bool pushCallScope() { return callScopes_.emplaceBack(); }
+  // Pops the innermost call scope, after which the handles that were lent to
+  // the call can be dropped again.
+  void popCallScope();
+  // Pops call scopes until there are `depth` left.
+  void popCallScopesTo(size_t depth);
 
   // Gets the exports object of a core instance, or null if the index is out of
   // range.

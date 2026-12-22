@@ -887,6 +887,7 @@ int32_t wasm::ComponentResourceNew(Instance* instance, void* selfRef,
              FailureMode::FailOnNegI32);
   ComponentResourceHandle value;
   value.rt.emplace(uint32_t(rtIndex));
+  value.own = true;
   value.rep = rep;
   uint32_t index = AddResourceHandle(
       instance->cx(), InstanceFromSelfRef(selfRef), std::move(value));
@@ -918,18 +919,31 @@ int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
     return instance->failBuiltin<int64_t>();
   }
 
+  // If this handle was lent out, it must not be dropped.
+  if (handle->numLends != 0) {
+    ReportTrapError(instance->cx(), JSMSG_WASM_COMPONENT_HANDLE_LENT);
+    return instance->failBuiltin<int64_t>();
+  }
+
   // Only the resource types defined by the component have destructors. We
   // return a 64-bit integer so that -1 can signify that no dtor must run.
-  int64_t result = -1;
-  if (!componentInstance.hostResourceCtor(rt)) {
-    result = int64_t(uint32_t(handle->rep));
+  bool isGuestResource = !componentInstance.hostResourceCtor(rt);
+  int64_t result = isGuestResource ? int64_t(uint32_t(handle->rep)) : -1;
+
+  // If this was a borrow, decrease the numBorrows on the call scope.
+  if (!handle->own) {
+    MOZ_ASSERT(handle->borrowScope < componentInstance.callScopeDepth());
+    componentInstance.callScope(handle->borrowScope).numBorrows--;
   }
+
+  // Remove the handle entry.
   componentInstance.handles().remove(uint32_t(index));
   return result;
 }
 
 int32_t wasm::ComponentJSValueToResource(Instance* instance, void* selfRef,
-                                         void* valueRef, int32_t rtIndex) {
+                                         void* valueRef, int32_t rtIndex,
+                                         int32_t borrow) {
   MOZ_ASSERT(SASigComponentJSValueToResource.failureMode ==
              FailureMode::FailOnNegI32);
   JSContext* cx = instance->cx();
@@ -955,10 +969,21 @@ int32_t wasm::ComponentJSValueToResource(Instance* instance, void* selfRef,
     return -1;
   }
 
-  // Add a handle table entry for this JS value.
+  // Build the handle for this JS value.
   ComponentResourceHandle handle;
   handle.rt.emplace(rt);
+  handle.own = !borrow;
   handle.hostValue = value;
+  if (borrow) {
+    // Increment the number of borrows this call received.
+    componentInstance.currentCallScope().numBorrows++;
+    // Track the call scope this handle belongs to. When dropped, it will
+    // decrease numBorrows.
+    MOZ_ASSERT(componentInstance.callScopeDepth() > 0);
+    handle.borrowScope = componentInstance.callScopeDepth() - 1;
+  }
+
+  // Add the handle to the table, return if that fails.
   uint32_t index = AddResourceHandle(cx, componentInstance, std::move(handle));
   if (!index) {
     return -1;
@@ -970,7 +995,8 @@ int32_t wasm::ComponentJSValueToResource(Instance* instance, void* selfRef,
 }
 
 void* wasm::ComponentResourceToJSValue(Instance* instance, void* selfRef,
-                                       int32_t handleIndex, int32_t rtIndex) {
+                                       int32_t handleIndex, int32_t rtIndex,
+                                       int32_t borrow) {
   MOZ_ASSERT(SASigComponentResourceToJSValue.failureMode ==
              FailureMode::FailOnInvalidRef);
   JSContext* cx = instance->cx();
@@ -990,10 +1016,70 @@ void* wasm::ComponentResourceToJSValue(Instance* instance, void* selfRef,
     return AnyRef::invalid().forCompiledCode();
   }
 
-  // For 'own' handles, remove the entry and return the stored JS value.
   RootedValue value(cx, handle->hostValue);
+
+  // Handle lending a handle to JS.
+  if (borrow) {
+    MOZ_ASSERT(componentInstance.callScopeDepth() > 0);
+    ComponentCallScope& scope = componentInstance.currentCallScope();
+
+    // We are lending this handle to JS. We keep our handle table entry and
+    // mark it as lent so that it may not be dropped. We add this handle to a
+    // list of lent handles so that when the call is over we can decrement
+    // numLends. See ComponentInstance::popCallScope.
+    if (!scope.lentHandles.append(uint32_t(handleIndex))) {
+      ReportOutOfMemory(cx);
+      return AnyRef::invalid().forCompiledCode();
+    }
+    handle->numLends++;
+
+    return AnyRef::fromJSValueOrInvalid(cx, value).forCompiledCode();
+  }
+  // Otherwise we're transferring ownership to JS.
+
+  // We cannot transfer ownership if we are already lending this handle.
+  if (handle->numLends != 0) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_HANDLE_LENT);
+    return AnyRef::invalid().forCompiledCode();
+  }
+
+  // We cannot transfer ownership if we don't own it.
+  if (!handle->own) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_NOT_OWNED);
+    return AnyRef::invalid().forCompiledCode();
+  }
+
+  // Remove our handle and return the handle's JS value.
   componentInstance.handles().remove(uint32_t(handleIndex));
   return AnyRef::fromJSValueOrInvalid(cx, value).forCompiledCode();
+}
+
+int32_t wasm::ComponentPushCallScope(Instance* instance, void* selfRef) {
+  MOZ_ASSERT(SASigComponentPushCallScope.failureMode ==
+             FailureMode::FailOnNegI32);
+  if (!InstanceFromSelfRef(selfRef).pushCallScope()) {
+    ReportOutOfMemory(instance->cx());
+    return -1;
+  }
+  return 0;
+}
+
+void wasm::ComponentPopCallScope(Instance* instance, void* selfRef) {
+  MOZ_ASSERT(SASigComponentPopCallScope.failureMode == FailureMode::Infallible);
+  InstanceFromSelfRef(selfRef).popCallScope();
+}
+
+int32_t wasm::ComponentCheckBorrowsDropped(Instance* instance, void* selfRef) {
+  MOZ_ASSERT(SASigComponentCheckBorrowsDropped.failureMode ==
+             FailureMode::FailOnNegI32);
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  MOZ_ASSERT(componentInstance.callScopeDepth() > 0);
+
+  if (componentInstance.currentCallScope().numBorrows != 0) {
+    ReportTrapError(instance->cx(), JSMSG_WASM_COMPONENT_BORROWS_NOT_DROPPED);
+    return -1;
+  }
+  return 0;
 }
 
 //////////////////////////////////////////////////////////////////////////////

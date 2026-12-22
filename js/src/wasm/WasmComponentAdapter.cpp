@@ -94,65 +94,9 @@ using ValueLocVector = Vector<ValueLoc, 8, SystemAllocPolicy>;
 //
 // Canonical ABI types.
 
-[[nodiscard]] static bool IsSupportedVariant(const ComponentType& type);
-
-static bool IsSupportedAdapterType(const ComponentType& type) {
-  switch (type.kind()) {
-    case ComponentTypeKind::Variant:
-    case ComponentTypeKind::Enum:
-    case ComponentTypeKind::Option:
-    case ComponentTypeKind::Result:
-      return IsSupportedVariant(type);
-    case ComponentTypeKind::Bool:
-    case ComponentTypeKind::F32:
-    case ComponentTypeKind::F64:
-    case ComponentTypeKind::Char:
-    case ComponentTypeKind::S8:
-    case ComponentTypeKind::U8:
-    case ComponentTypeKind::S16:
-    case ComponentTypeKind::U16:
-    case ComponentTypeKind::S32:
-    case ComponentTypeKind::U32:
-    case ComponentTypeKind::S64:
-    case ComponentTypeKind::U64:
-    case ComponentTypeKind::String:
-    case ComponentTypeKind::Flags:
-    case ComponentTypeKind::Own:
-      return true;
-    case ComponentTypeKind::List:
-      return IsSupportedAdapterType(type.asList());
-    case ComponentTypeKind::Tuple:
-      for (const ComponentType& item : type.asTuple()) {
-        if (!IsSupportedAdapterType(item)) {
-          return false;
-        }
-      }
-      return true;
-    case ComponentTypeKind::Record:
-      for (const ComponentRecordField& field : type.asRecord()) {
-        if (!IsSupportedAdapterType(field.type)) {
-          return false;
-        }
-      }
-      return true;
-    default:
-      return false;
-  }
-}
-
-// Throw an error if the adapter isn't supported yet.
-[[nodiscard]] static bool CheckSupportedAdapterFuncType(
-    JSContext* cx, const ComponentFuncType& funcType) {
-  bool supported = funcType.resultType.isNothing() ||
-                   IsSupportedAdapterType(*funcType.resultType);
-  for (const ComponentType& type : funcType.paramTypes) {
-    supported = supported && IsSupportedAdapterType(type);
-  }
-  if (!supported) {
-    JS_ReportErrorASCII(cx, "component function type is not supported yet");
-    return false;
-  }
-  return true;
+static bool ParamsContainBorrow(const ComponentFuncType& funcType) {
+  return std::any_of(funcType.paramTypes.begin(), funcType.paramTypes.end(),
+                     [](const ComponentType& t) { return t.containsBorrow(); });
 }
 
 // Gets the tuple of a function's params if the canonical ABI passes them in
@@ -330,19 +274,6 @@ using VariantCaseVector = Vector<VariantCase, 4, SystemAllocPolicy>;
     default:
       MOZ_CRASH("not a variant-like type");
   }
-}
-
-[[nodiscard]] static bool IsSupportedVariant(const ComponentType& type) {
-  VariantCaseVector cases;
-  if (!GetVariantCases(type, &cases)) {
-    return false;
-  }
-  for (const VariantCase& c : cases) {
-    if (c.type && !IsSupportedAdapterType(*c.type)) {
-      return false;
-    }
-  }
-  return true;
 }
 
 // The location of the payload of the variant at `loc`.
@@ -1378,6 +1309,8 @@ bool LiftLowerBuilder::importCanonOpts(
 //     (global.set $enteredGuest (i32.const 1))
 //     ;; callGuest
 //     (local.set $result (call $callee (local.get flat-param)*))  ;; or $ptr
+//     ;; if the params contain a borrow
+//     (call $ComponentCheckBorrowsDropped (global.get $self))
 //     ;; with a result pointer
 //     (call $ComponentCheckRange $result (i32.const 1) (i32.const size)
 //                                (i32.const align))
@@ -1471,6 +1404,10 @@ bool LiftLowerBuilder::emitLiftAdapter(
   callGuest(calleeIndex, calleeResultType, [&]() { localGetRange(coreArgs); });
   if (calleeResultType) {
     localSet(calleeResult);
+  }
+  if (ParamsContainBorrow(funcType)) {
+    selfGet();
+    callBuiltin(Id::ComponentCheckBorrowsDropped);
   }
 
   // Convert the core wasm result to a JS return value.
@@ -1586,6 +1523,8 @@ bool LiftLowerBuilder::emitToJSValueResultUnwrapped(const ComponentType& type,
 //
 //   (func (param flat-param)* (param $retptr i32)? (result flat-result)?
 //     ;; emitCheckMayLeave()
+//     ;; if the params contain a borrow, which are lent to the call
+//     (call $ComponentPushCallScope (global.get $self))
 //     ;; with more than MaxFlatParams flat params, the only flat param
 //     ;; points to the params
 //     (call $ComponentCheckRange $ptr (i32.const 1) (i32.const size)
@@ -1599,6 +1538,8 @@ bool LiftLowerBuilder::emitToJSValueResultUnwrapped(const ComponentType& type,
 //         ;; for a `result`, the `ok` case with $jsResult as its payload
 //         ;; otherwise, ToComponentValue for $jsResult
 //         ;; into a flat local or to $retptr
+//       ;; if the params contain a borrow
+//       (call $ComponentPopCallScope (global.get $self))
 //       (return (local.get $flatResult)?)
 //     end
 //     ;; the host function threw
@@ -1607,6 +1548,8 @@ bool LiftLowerBuilder::emitToJSValueResultUnwrapped(const ComponentType& type,
 //     ;; trapIfThrow(ImportException)
 //       (local.set $jsError (call $ComponentExceptionJSValue $exn))
 //       ;; the `error` case with $jsError as its payload
+//     ;; if the params contain a borrow
+//     (call $ComponentPopCallScope (global.get $self))
 //     (return (local.get $flatResult)?)
 //     ;; otherwise
 //     drop
@@ -1621,7 +1564,12 @@ bool LiftLowerBuilder::emitLowerAdapter(
       loweredFunc.coreFlattenedFuncType;
   const FuncType& coreFuncType = flattenedFuncType.coreFuncTypeDef->funcType();
 
+  bool lendsBorrows = ParamsContainBorrow(funcType);
   emitCheckMayLeave();
+  if (lendsBorrows) {
+    selfGet();
+    callBuiltin(Id::ComponentPushCallScope);
+  }
 
   // If there are too many params, they get passed as a tuple stored in memory.
   mozilla::Maybe<ComponentType> paramTuple;
@@ -1702,7 +1650,13 @@ bool LiftLowerBuilder::emitLowerAdapter(
   bool isResult = funcType.resultType &&
                   funcType.resultType->kind() == ComponentTypeKind::Result;
 
+  // The call is over once its result is lowered, which ends the lending of its
+  // borrows.
   auto emitReturn = [&]() {
+    if (lendsBorrows) {
+      selfGet();
+      callBuiltin(Id::ComponentPopCallScope);
+    }
     if (flatResultType) {
       localGet(flatResult);
     }
@@ -1878,10 +1832,12 @@ bool LiftLowerBuilder::emitToComponentValue(const ComponentType& type,
       return emitToComponentValueVariant(type, jsValue, loc,
                                          /*parentIsOption=*/parentIsOption);
     case ComponentTypeKind::Own:
+    case ComponentTypeKind::Borrow:
       selfGet();
       localGet(jsValue);
       i32Const(
-          int32_t(component_.runtimeResourceTypeIndex(type.asOwn()).index));
+          int32_t(component_.runtimeResourceTypeIndexForHandle(type).index));
+      i32Const(kind == ComponentTypeKind::Borrow);
       callBuiltin(Id::ComponentJSValueToResource);
       emitSetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
       return true;
@@ -1951,10 +1907,12 @@ bool LiftLowerBuilder::emitToJSValue(const ComponentType& type,
     case ComponentTypeKind::Result:
       return emitToJSValueVariant(type, loc, /*parentIsOption=*/parentIsOption);
     case ComponentTypeKind::Own:
+    case ComponentTypeKind::Borrow:
       selfGet();
       emitGetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
       i32Const(
-          int32_t(component_.runtimeResourceTypeIndex(type.asOwn()).index));
+          int32_t(component_.runtimeResourceTypeIndexForHandle(type).index));
+      i32Const(kind == ComponentTypeKind::Borrow);
       callBuiltin(Id::ComponentResourceToJSValue);
       return true;
     case ComponentTypeKind::S8:
@@ -3002,8 +2960,21 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
   // state must be saved and restored.
   bool outerEnteredGuest = instance.liftCallEnteredGuest();
   instance.setLiftCallEnteredGuest(false);
-  auto restoreEnteredGuest = mozilla::MakeScopeExit(
-      [&] { instance.setLiftCallEnteredGuest(outerEnteredGuest); });
+
+  // Track the borrowed handles given to this call.
+  size_t callScopeDepth = instance.callScopeDepth();
+  if (!instance.pushCallScope()) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  auto restoreAfterCall = mozilla::MakeScopeExit([&] {
+    instance.setLiftCallEnteredGuest(outerEnteredGuest);
+
+    // Multiple call scopes could have been left behind if there was a trap,
+    // clean them all up.
+    instance.popCallScopesTo(callScopeDepth);
+  });
 
   // Call the real lifted function adapter, catching all errors including traps
   // here.
@@ -3016,7 +2987,6 @@ static bool LiftedFunction(JSContext* cx, unsigned argc, Value* vp) {
   if (IsPendingTrap(cx) || instance.liftCallEnteredGuest()) {
     instance.setTrapped();
   }
-
   return false;
 }
 
@@ -3026,10 +2996,6 @@ bool wasm::CreateLiftedFunction(
     const ComponentCanonOptValues& opts, Handle<JSAtom*> name,
     MutableHandleFunction result) {
   const ComponentFuncType& funcType = liftedFunc.funcTypeDef().asFunc();
-  if (!CheckSupportedAdapterFuncType(cx, funcType)) {
-    return false;
-  }
-
   ValTypeVector params, results;
   if (!params.appendN(ValType(RefType::extern_()),
                       funcType.paramTypes.length()) ||
@@ -3073,10 +3039,6 @@ bool wasm::CreateLoweredFunction(
     const ComponentFuncType& funcType,
     const ComponentLoweredFuncDesc& loweredFunc, HandleObject hostCallable,
     const ComponentCanonOptValues& opts, MutableHandleFunction result) {
-  if (!CheckSupportedAdapterFuncType(cx, funcType)) {
-    return false;
-  }
-
   ValTypeVector hostParams, hostResults;
   if (!hostParams.appendN(ValType(RefType::extern_()),
                           funcType.paramTypes.length()) ||

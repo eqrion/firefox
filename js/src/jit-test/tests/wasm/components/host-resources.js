@@ -16,28 +16,43 @@
   }
 }
 
-// The component keeps one owned handle of $r.
-function instantiate(R) {
+// The component keeps one owned handle of $r, and forwards borrows to the `get`
+// import, which returns the resource's value. `lend(r)` drops the handle it was lent unless
+// `keep` is set.
+function instantiate(R, { keep = false } = {}) {
   return new WebAssembly.ComponentInstance(
     new WebAssembly.Component(wasmTextToBinary(`(component
       (import "r" (type $r (sub resource)))
+      (import "get" (func $get (param "r" (borrow $r)) (result u32)))
+      (core func $get' (canon lower (func $get)))
       (core func $drop (canon resource.drop $r))
       (core module $M
+        (import "" "get" (func $get (param i32) (result i32)))
         (import "" "drop" (func $drop (param i32)))
         (global $kept (mut i32) (i32.const 0))
         (func (export "keep") (param i32) (result i32)
           (global.set $kept (local.get 0))
           (local.get 0))
         (func (export "give-back") (result i32) (global.get $kept))
-        (func (export "drop-kept") (call $drop (global.get $kept))))
+        (func (export "drop-kept") (call $drop (global.get $kept)))
+        (func (export "get-kept") (result i32) (call $get (global.get $kept)))
+        (func (export "lend") (param i32) (result i32)
+          (local $result i32)
+          (local.set $result (call $get (local.get 0)))
+          ${keep ? "" : "(call $drop (local.get 0))"}
+          (local.get $result)))
       (core instance $m (instantiate $M (with "" (instance
+        (export "get" (func $get'))
         (export "drop" (func $drop))))))
       (func (export "keep") (param "r" (own $r)) (result u32)
         (canon lift (core func $m "keep")))
       (func (export "give-back") (result (own $r))
         (canon lift (core func $m "give-back")))
       (func (export "drop-kept") (canon lift (core func $m "drop-kept")))
-    )`)), { R }).exports;
+      (func (export "get-kept") (result u32) (canon lift (core func $m "get-kept")))
+      (func (export "lend") (param "r" (borrow $r)) (result u32)
+        (canon lift (core func $m "lend")))
+    )`)), { R, get: r => r.value }).exports;
 }
 
 class R {
@@ -46,12 +61,30 @@ class R {
 
 // An owned handle holds the JS object, which is lifted back as itself.
 {
-  const { keep, giveBack } = instantiate(R);
+  const { keep, giveBack, getKept } = instantiate(R);
   const r = new R(5);
   assertEq(keep(r), 1);
+  assertEq(getKept(), 5);
   assertEq(giveBack(), r);
   assertErrorMessage(() => giveBack(), WebAssembly.RuntimeError,
                      /invalid resource handle/);
+}
+
+// A borrowed handle can be lent on to an import, and is dropped by the guest.
+{
+  const { lend } = instantiate(R);
+  const r = new R(7);
+  assertEq(lend(r), 7);
+  assertEq(lend(r), 7);
+}
+
+// A borrowed handle that isn't dropped traps when the call returns.
+{
+  const { lend } = instantiate(R, { keep: true });
+  assertErrorMessage(() => lend(new R(1)), WebAssembly.RuntimeError,
+                     /borrowed resource handles were not dropped/);
+  assertErrorMessage(() => lend(new R(1)), WebAssembly.RuntimeError,
+                     /locked down/);
 }
 
 // Dropping an owned handle of an imported type releases the JS object.
@@ -65,9 +98,11 @@ class R {
 
 // Values are brand checked with instanceof, before entering the guest.
 {
-  const { keep } = instantiate(R);
+  const { keep, lend } = instantiate(R);
   for (const value of [{}, null, 1, new (class Other {})()]) {
     assertErrorMessage(() => keep(value), TypeError,
+                       /not a resource of the expected type/);
+    assertErrorMessage(() => lend(value), TypeError,
                        /not a resource of the expected type/);
   }
   assertEq(keep(Object.create(R.prototype)), 1);
@@ -141,30 +176,40 @@ const dropComponent = new WebAssembly.Component(wasmTextToBinary(`(component
     (func (export "drop") (param i32) (call $drop (local.get 0))))
   (core instance $m (instantiate $M (with "" (instance (export "drop" (func $drop))))))
   (func (export "drop-own") (param "x" (own $r)) (canon lift (core func $m "drop")))
+  (func (export "drop-borrow") (param "x" (borrow $r)) (canon lift (core func $m "drop")))
 )`));
 {
   class C {
     [Symbol.dispose]() { throw new Error("disposed"); }
   }
-  const { dropOwn } =
+  const { dropOwn, dropBorrow } =
     new WebAssembly.ComponentInstance(dropComponent, { R: C }).exports;
   dropOwn(new C());
+  dropBorrow(new C());
 }
 
-// Brand checks of host resources, by conversions to own handles in arguments,
-// and of an import's return value.
+// Brand checks of host resources, by conversions to own and borrow handles in
+// arguments, and of an import's return value.
 const brandComponent = new WebAssembly.Component(wasmTextToBinary(`(component
   (import "r" (type $r (sub resource)))
   (import "make" (func $make (result (own $r))))
   (core func $make' (canon lower (func $make)))
+  (core func $drop (canon resource.drop $r))
   (core module $M
     (import "" "make" (func $make (result i32)))
+    (import "" "drop" (func $drop (param i32)))
     (func (export "identity") (param i32) (result i32) (local.get 0))
+    (func (export "check-borrow") (param i32) (result i32)
+      (call $drop (local.get 0))
+      (i32.const 1))
     (func (export "make-via-import") (result i32) (call $make)))
   (core instance $m (instantiate $M (with "" (instance
-    (export "make" (func $make'))))))
+    (export "make" (func $make'))
+    (export "drop" (func $drop))))))
   (func (export "identity") (param "x" (own $r)) (result (own $r))
     (canon lift (core func $m "identity")))
+  (func (export "check-borrow") (param "x" (borrow $r)) (result u32)
+    (canon lift (core func $m "check-borrow")))
   (func (export "make-via-import") (result (own $r))
     (canon lift (core func $m "make-via-import")))
 )`));
@@ -176,12 +221,14 @@ function branded(R, make = () => { throw new Error("unused"); }) {
 {
   class C {}
   class Sub extends C {}
-  const { identity } = branded(C);
+  const { identity, checkBorrow } = branded(C);
   const sub = new Sub();
   assertEq(identity(sub), sub);
+  assertEq(checkBorrow(sub), 1);
   for (const value of [undefined, true, "s", 1n, Symbol(), [], Object.create(null),
                        () => {}, C, C.prototype]) {
     assertErrorMessage(() => identity(value), TypeError, /not a resource of the expected type/);
+    assertErrorMessage(() => checkBorrow(value), TypeError, /not a resource of the expected type/);
   }
 }
 
@@ -214,8 +261,9 @@ function branded(R, make = () => { throw new Error("unused"); }) {
 
 // An arrow function links, but has no prototype so nothing passes.
 {
-  const { identity } = branded(() => {});
+  const { identity, checkBorrow } = branded(() => {});
   assertErrorMessage(() => identity({}), TypeError, /'prototype' property .* is not an object/);
+  assertErrorMessage(() => checkBorrow({}), TypeError, /'prototype' property .* is not an object/);
   assertErrorMessage(() => identity(1), TypeError, /not a resource of the expected type/);
 }
 
@@ -225,8 +273,9 @@ function branded(R, make = () => { throw new Error("unused"); }) {
   class T {
     static [Symbol.hasInstance]() { throw new RangeError("hasInstance"); }
   }
-  const { identity, makeViaImport } = branded(T, () => ({}));
+  const { identity, checkBorrow, makeViaImport } = branded(T, () => ({}));
   assertErrorMessage(() => identity({}), RangeError, /hasInstance/);
+  assertErrorMessage(() => checkBorrow({}), RangeError, /hasInstance/);
   assertErrorMessage(() => makeViaImport(), WebAssembly.RuntimeError,
                      /exception thrown by a component function import/);
 }
@@ -249,7 +298,12 @@ function branded(R, make = () => { throw new Error("unused"); }) {
 // repeatedly.
 const identityComponent = new WebAssembly.Component(wasmTextToBinary(`(component
   (import "r" (type $r (sub resource)))
+  (import "recv" (func $recv (param "x" (borrow $r))))
+  (core func $recv' (canon lower (func $recv)))
+  (core func $drop (canon resource.drop $r))
   (core module $M
+    (import "" "recv" (func $recv (param i32)))
+    (import "" "drop" (func $drop (param i32)))
     (memory (export "mem") 1)
     (global $next (mut i32) (i32.const 64))
     (func (export "realloc") (param i32 i32) (param $align i32) (param $size i32) (result i32)
@@ -262,12 +316,16 @@ const identityComponent = new WebAssembly.Component(wasmTextToBinary(`(component
       (i32.store (i32.const 0) (local.get 0))
       (i32.store (i32.const 4) (local.get 1))
       (i32.const 0))
+    (func (export "send") (param i32) (call $recv (local.get 0)) (call $drop (local.get 0)))
     (func (export "fail") (param i32) (result i32) (call $ret2 (i32.const 1) (local.get 0))))
-  (core instance $m (instantiate $M))
+  (core instance $m (instantiate $M (with "" (instance
+    (export "recv" (func $recv'))
+    (export "drop" (func $drop))))))
   (type $rec' (record (field "a" (own $r)) (field "b" u32)))
   (type $var' (variant (case "none") (case "some" (own $r))))
   (export $rec "rec" (type $rec'))
   (export $var "var" (type $var'))
+  (func (export "send") (param "x" (borrow $r)) (canon lift (core func $m "send")))
   (func (export "roundtrip-list") (param "x" (list (own $r))) (result (list (own $r)))
     (canon lift (core func $m "ret2") (memory (core memory $m "mem")) (realloc (core func $m "realloc"))))
   (func (export "roundtrip-option") (param "x" (option (own $r))) (result (option (own $r)))
@@ -279,11 +337,12 @@ const identityComponent = new WebAssembly.Component(wasmTextToBinary(`(component
   (func (export "fail") (param "x" (own $r)) (result (result u32 (error (own $r))))
     (canon lift (core func $m "fail") (memory (core memory $m "mem"))))
 )`));
-function identities(R) {
-  return new WebAssembly.ComponentInstance(identityComponent, { R }).exports;
+function identities(R, recv = () => {}) {
+  return new WebAssembly.ComponentInstance(identityComponent, { R, recv }).exports;
 }
 for (const R of [class C {}, Map]) {
-  const e = identities(R);
+  let received;
+  const e = identities(R, x => { received = x; });
   const a = new R();
   const b = new R();
 
@@ -316,6 +375,9 @@ for (const R of [class C {}, Map]) {
     assertEq(error instanceof WebAssembly.ComponentError, true);
     assertEq(error.data, a);
   }
+
+  e.send(a);
+  assertEq(received, a);
 }
 
 // A list element failing the brand check is a TypeError. Elements are
