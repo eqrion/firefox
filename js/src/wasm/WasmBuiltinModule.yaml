@@ -1061,6 +1061,36 @@
   fail_mode: FailOnInstanceFlag
   uses_memory: false
 
+- op: ComponentJSValueToResource
+  symbolic_address:
+    name: ComponentJSValueToResource
+    type: Args_Int32_GeneralGeneralGeneralInt32
+    needs_thunk: true
+  entry: ComponentJSValueToResource
+  export: componentJSValueToResource
+  params:
+    - 'externref'
+    - 'externref'
+    - 'i32'
+  result: 'i32'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
+- op: ComponentResourceToJSValue
+  symbolic_address:
+    name: ComponentResourceToJSValue
+    type: Args_General_GeneralGeneralInt32Int32
+    needs_thunk: true
+  entry: ComponentResourceToJSValue
+  export: componentResourceToJSValue
+  params:
+    - 'externref'
+    - 'i32'
+    - 'i32'
+  result: 'externref'
+  fail_mode: FailOnInvalidRef
+  uses_memory: false
+
 # Traps and exceptions.
 - op: ComponentTrap
   symbolic_address:

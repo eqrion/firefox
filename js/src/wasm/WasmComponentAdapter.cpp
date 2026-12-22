@@ -117,6 +117,7 @@ static bool IsSupportedAdapterType(const ComponentType& type) {
     case ComponentTypeKind::U64:
     case ComponentTypeKind::String:
     case ComponentTypeKind::Flags:
+    case ComponentTypeKind::Own:
       return true;
     case ComponentTypeKind::List:
       return IsSupportedAdapterType(type.asList());
@@ -1208,12 +1209,14 @@ namespace {
 // Builds the adapter of a lifted or lowered function, which converts values
 // between JS and the canonical ABI with the function's canonical options.
 class MOZ_STACK_CLASS LiftLowerBuilder : public AdapterBuilder {
+  const Component& component_;
   ComponentStringEncoding stringEncoding_ = ComponentStringEncoding::UTF8;
   // The realloc function, or UINT32_MAX if there is none.
   uint32_t realloc_ = UINT32_MAX;
 
  public:
-  explicit LiftLowerBuilder(JSContext* cx) : AdapterBuilder(cx) {}
+  LiftLowerBuilder(JSContext* cx, const Component& component)
+      : AdapterBuilder(cx), component_(component) {}
 
   // Imports the memory and functions of the canonical options, and sets up
   // `postReturnFuncIndex` with its function index if it is present.
@@ -1874,6 +1877,14 @@ bool LiftLowerBuilder::emitToComponentValue(const ComponentType& type,
     case ComponentTypeKind::Result:
       return emitToComponentValueVariant(type, jsValue, loc,
                                          /*parentIsOption=*/parentIsOption);
+    case ComponentTypeKind::Own:
+      selfGet();
+      localGet(jsValue);
+      i32Const(
+          int32_t(component_.runtimeResourceTypeIndex(type.asOwn()).index));
+      callBuiltin(Id::ComponentJSValueToResource);
+      emitSetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
+      return true;
     case ComponentTypeKind::S8:
     case ComponentTypeKind::U8:
     case ComponentTypeKind::S16:
@@ -1939,6 +1950,13 @@ bool LiftLowerBuilder::emitToJSValue(const ComponentType& type,
     case ComponentTypeKind::Option:
     case ComponentTypeKind::Result:
       return emitToJSValueVariant(type, loc, /*parentIsOption=*/parentIsOption);
+    case ComponentTypeKind::Own:
+      selfGet();
+      emitGetScalar(GetScalarMemoryOps(ComponentTypeKind::U32), loc);
+      i32Const(
+          int32_t(component_.runtimeResourceTypeIndex(type.asOwn()).index));
+      callBuiltin(Id::ComponentResourceToJSValue);
+      return true;
     case ComponentTypeKind::S8:
     case ComponentTypeKind::U8:
     case ComponentTypeKind::S16:
@@ -3021,7 +3039,7 @@ bool wasm::CreateLiftedFunction(
   }
 
   RootedFunction adapter(cx);
-  LiftLowerBuilder b(cx);
+  LiftLowerBuilder b(cx, instanceObj->instance().component());
   uint32_t calleeIndex;
   mozilla::Maybe<uint32_t> postReturnFuncIndex;
   if (!b.init(instanceObj) || !b.addLiftCallEnteredGuestGlobal(instanceObj) ||
@@ -3068,7 +3086,7 @@ bool wasm::CreateLoweredFunction(
     return false;
   }
 
-  LiftLowerBuilder b(cx);
+  LiftLowerBuilder b(cx, instanceObj->instance().component());
   uint32_t hostIndex;
   mozilla::Maybe<uint32_t> postReturnFuncIndex;
   if (!b.init(instanceObj) ||

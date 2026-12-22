@@ -1980,6 +1980,7 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   coreInstanceExports_.trace(trc);
   TraceEdge(trc, &liftCallEnteredGuestGlobal_, "entered guest global");
   TraceEdge(trc, &mayLeaveGlobal_, "may leave global");
+  handles_.trace(trc);
   hostResourceCtors_.trace(trc);
 }
 
@@ -1990,6 +1991,10 @@ bool ComponentInstance::liftCallEnteredGuest() const {
 void ComponentInstance::setLiftCallEnteredGuest(bool entered) {
   *static_cast<int32_t*>(liftCallEnteredGuestGlobal_->addressOfCell()) =
       entered;
+}
+
+void ComponentResourceHandle::trace(JSTracer* trc) {
+  TraceEdge(trc, &hostValue, "component resource handle host value");
 }
 
 bool ComponentHandleTable::add(ComponentResourceHandle&& handle,

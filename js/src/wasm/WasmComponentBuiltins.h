@@ -183,10 +183,19 @@ int32_t ComponentResourceNew(Instance* instance, void* selfRef, int32_t rep,
                              int32_t rtIndex);
 int32_t ComponentResourceRep(Instance* instance, void* selfRef,
                              int32_t handleIndex, int32_t rtIndex);
-// The canonical ABI's resource.drop, except for calling the destructor. Returns
-// the zero-extended rep to call the destructor with.
+// The canonical ABI's resource.drop, except for calling the destructor. If the
+// caller should call the destructor then this returns the zero-extended rep to
+// call it with, and otherwise -1.
 int64_t ComponentResourceDrop(Instance* instance, void* selfRef,
                               int32_t handleIndex, int32_t rtIndex);
+
+// ToComponentValue for an own, which brand checks the value, adds it to the
+// handle table and returns its index.
+int32_t ComponentJSValueToResource(Instance* instance, void* selfRef,
+                                   void* valueRef, int32_t rtIndex);
+// ToJSValue for an own, which removes its handle from the handle table.
+void* ComponentResourceToJSValue(Instance* instance, void* selfRef,
+                                 int32_t handleIndex, int32_t rtIndex);
 
 //////////////////////////////////////////////////////////////////////////////
 //

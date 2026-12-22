@@ -911,18 +911,89 @@ int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
   MOZ_ASSERT(SASigComponentResourceDrop.failureMode ==
              FailureMode::FailOnInstanceFlag);
   ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
   ComponentResourceHandle* handle =
-      GetResourceHandle(instance->cx(), componentInstance, index,
-                        RuntimeResourceTypeIndex(uint32_t(rtIndex)));
+      GetResourceHandle(instance->cx(), componentInstance, index, rt);
   if (!handle) {
     return instance->failBuiltin<int64_t>();
   }
 
-  int32_t rep = handle->rep;
+  // Only the resource types defined by the component have destructors. We
+  // return a 64-bit integer so that -1 can signify that no dtor must run.
+  int64_t result = -1;
+  if (!componentInstance.hostResourceCtor(rt)) {
+    result = int64_t(uint32_t(handle->rep));
+  }
   componentInstance.handles().remove(uint32_t(index));
-  // We return a 64-bit integer so that later we can signify borrowed handles
-  // which must not run dtors.
-  return int64_t(uint32_t(rep));
+  return result;
+}
+
+int32_t wasm::ComponentJSValueToResource(Instance* instance, void* selfRef,
+                                         void* valueRef, int32_t rtIndex) {
+  MOZ_ASSERT(SASigComponentJSValueToResource.failureMode ==
+             FailureMode::FailOnNegI32);
+  JSContext* cx = instance->cx();
+  RootedValue value(cx, AnyRef::fromCompiledCode(valueRef).toJSValue());
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
+
+  RootedObject ctor(cx, componentInstance.hostResourceCtor(rt));
+  if (!ctor) {
+    JS_ReportErrorASCII(cx, "guest resources are not supported yet");
+    return -1;
+  }
+
+  // Perform the "brand check" for this imported resource type. Currently just
+  // an 'instanceof' check.
+  bool isInstance;
+  if (!InstanceofOperator(cx, ctor, value, &isInstance)) {
+    return -1;
+  }
+  if (!isInstance) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_COMPONENT_BAD_RESOURCE);
+    return -1;
+  }
+
+  // Add a handle table entry for this JS value.
+  ComponentResourceHandle handle;
+  handle.rt.emplace(rt);
+  handle.hostValue = value;
+  uint32_t index = AddResourceHandle(cx, componentInstance, std::move(handle));
+  if (!index) {
+    return -1;
+  }
+
+  // TODO(wasm-cm): re-evaluate whether lift call entered guest is worthwhile.
+  componentInstance.setLiftCallEnteredGuest(true);
+  return int32_t(index);
+}
+
+void* wasm::ComponentResourceToJSValue(Instance* instance, void* selfRef,
+                                       int32_t handleIndex, int32_t rtIndex) {
+  MOZ_ASSERT(SASigComponentResourceToJSValue.failureMode ==
+             FailureMode::FailOnInvalidRef);
+  JSContext* cx = instance->cx();
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
+
+  // Skip guest resources for now.
+  if (!componentInstance.hostResourceCtor(rt)) {
+    JS_ReportErrorASCII(cx, "guest resources are not supported yet");
+    return AnyRef::invalid().forCompiledCode();
+  }
+
+  // Get the handle entry in the table.
+  ComponentResourceHandle* handle =
+      GetResourceHandle(cx, componentInstance, handleIndex, rt);
+  if (!handle) {
+    return AnyRef::invalid().forCompiledCode();
+  }
+
+  // For 'own' handles, remove the entry and return the stored JS value.
+  RootedValue value(cx, handle->hostValue);
+  componentInstance.handles().remove(uint32_t(handleIndex));
+  return AnyRef::fromJSValueOrInvalid(cx, value).forCompiledCode();
 }
 
 //////////////////////////////////////////////////////////////////////////////

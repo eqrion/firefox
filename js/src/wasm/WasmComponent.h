@@ -1336,16 +1336,18 @@ struct ComponentCanonOptValues;
 struct ComponentResourceHandle {
   // The resource type of the handle, or Nothing for a free slot of the table.
   mozilla::Maybe<RuntimeResourceTypeIndex> rt;
-  // The representation of the resource.
+  // The representation of a resource whose type the component defines.
   int32_t rep = 0;
+  // The JS value of a resource whose type the component imports.
+  HeapPtr<JS::Value> hostValue;
 
   bool isFree() const { return rt.isNothing(); }
+  void trace(JSTracer* trc);
 };
 
 // A component instance's handle table for storing resource handles.
 class ComponentHandleTable {
-  using HandleVector =
-      mozilla::Vector<ComponentResourceHandle, 0, SystemAllocPolicy>;
+  using HandleVector = GCVector<ComponentResourceHandle, 0, SystemAllocPolicy>;
   using FreeList = mozilla::Vector<uint32_t, 0, SystemAllocPolicy>;
 
   // A dense table of possibly empty entries.
@@ -1373,6 +1375,8 @@ class ComponentHandleTable {
 
   // Removes the value at `index`, which must exist.
   void remove(uint32_t index);
+
+  void trace(JSTracer* trc) { entries_.trace(trc); }
 };
 
 // The index spaces of a ComponentInstance that are only needed while it is
@@ -1555,6 +1559,8 @@ class ComponentInstance {
   WasmGlobalObject* mayLeaveGlobal() const { return mayLeaveGlobal_; }
 
   ComponentHandleTable& handles() { return handles_; }
+
+  const Component& component() const { return *component_; }
 
   // The JS constructor of an imported resource type, or null for a resource
   // type defined by the component.
