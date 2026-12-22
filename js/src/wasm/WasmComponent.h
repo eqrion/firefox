@@ -1332,6 +1332,49 @@ using SharedComponent = RefPtr<const Component>;
 
 struct ComponentCanonOptValues;
 
+// A handle in a component instance's handle table.
+struct ComponentResourceHandle {
+  // The resource type of the handle, or Nothing for a free slot of the table.
+  mozilla::Maybe<RuntimeResourceTypeIndex> rt;
+  // The representation of the resource.
+  int32_t rep = 0;
+
+  bool isFree() const { return rt.isNothing(); }
+};
+
+// A component instance's handle table for storing resource handles.
+class ComponentHandleTable {
+  using HandleVector =
+      mozilla::Vector<ComponentResourceHandle, 0, SystemAllocPolicy>;
+  using FreeList = mozilla::Vector<uint32_t, 0, SystemAllocPolicy>;
+
+  // A dense table of possibly empty entries.
+  HandleVector entries_;
+  // The indices of the free slots of `entries_`.
+  FreeList free_;
+
+ public:
+  // Spec enforced upper limit that allows for source languages to tag handles.
+  static constexpr uint32_t MaxLength = (1u << 28) - 1;
+  // The first entry is never used to let '0' be a guaranteed null handle.
+  static constexpr uint32_t NullHandle = 0;
+
+  [[nodiscard]] bool init() {
+    // Always start with the null entry.
+    return entries_.resize(1);
+  }
+
+  // Adds a handle and return its index. Yields 'NullHandle' when full so that
+  // a trap can happen. Returns false on OOM.
+  [[nodiscard]] bool add(ComponentResourceHandle&& value, uint32_t* index);
+
+  // Gets a value, or null if there is none at `index`.
+  ComponentResourceHandle* get(uint32_t index);
+
+  // Removes the value at `index`, which must exist.
+  void remove(uint32_t index);
+};
+
 // The index spaces of a ComponentInstance that are only needed while it is
 // being instantiated. This lives on the stack during ComponentInstance::init.
 struct MOZ_STACK_CLASS ComponentInstantiation {
@@ -1354,8 +1397,9 @@ struct MOZ_STACK_CLASS ComponentInstantiation {
   // Indices correspond 1:1 with Component::instances().
   JS::RootedVector<JSObject*> instanceValues;
 
-  // The function for each core func defined by (canon lower), created when it
-  // is first used, so that every use gets the same function.
+  // The function for each core func defined by the component, with (canon
+  // lower) or a resource builtin. Each is created when it is first used, so
+  // that every use gets the same function.
   //
   // Indices correspond 1:1 with Component::coreFuncs().
   JS::RootedVector<JSObject*> loweredFuncs;
@@ -1397,9 +1441,11 @@ class ComponentInstance {
 
   // A mutable i32 global that is the canonical ABI's may_leave flag. It is
   // cleared while an adapter calls realloc or post-return, during which the
-  // instance traps if it calls an import. Every
+  // instance traps if it calls an import, resource.new or resource.drop. Every
   // adapter module imports it.
   HeapPtr<WasmGlobalObject*> mayLeaveGlobal_;
+
+  ComponentHandleTable handles_;
 
   // Only WasmComponentInstanceObject can call the private trace function.
   friend class js::WasmComponentInstanceObject;
@@ -1445,6 +1491,12 @@ class ComponentInstance {
                                     uint32_t coreFuncIndex,
                                     const ComponentLoweredFuncDesc& lowered,
                                     MutableHandleValue val);
+  // Get or lazily create the function for a resource builtin defined in this
+  // component.
+  [[nodiscard]] bool getResourceBuiltinFunc(
+      JSContext* cx, ComponentInstantiation& instantiation,
+      uint32_t coreFuncIndex, const ComponentResourceBuiltin& builtin,
+      MutableHandleValue val);
   [[nodiscard]] bool instantiateCoreModule(
       JSContext* cx, const CoreInstanceDescFromModule& desc,
       MutableHandleObject exportsObj) const;
@@ -1491,6 +1543,8 @@ class ComponentInstance {
   void setLiftCallEnteredGuest(bool entered);
 
   WasmGlobalObject* mayLeaveGlobal() const { return mayLeaveGlobal_; }
+
+  ComponentHandleTable& handles() { return handles_; }
 
   // Gets the exports object of a core instance, or null if the index is out of
   // range.

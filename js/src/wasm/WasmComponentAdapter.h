@@ -80,6 +80,15 @@ struct MOZ_STACK_CLASS ComponentCanonOptValues {
     const ComponentLoweredFuncDesc& loweredFunc, HandleObject hostCallable,
     const ComponentCanonOptValues& opts, MutableHandleFunction result);
 
+// Creates the core function for a canon resource.new, resource.rep, or
+// resource.drop of the runtime resource type `rt`. `dtor` is the destructor
+// that resource.drop calls, or null if there is none.
+[[nodiscard]] bool CreateResourceBuiltinFunction(
+    JSContext* cx, Handle<WasmComponentInstanceObject*> instanceObj,
+    ComponentResourceBuiltin::Kind kind, RuntimeResourceTypeIndex rt,
+    const TypeDef& coreFuncType, HandleFunction dtor,
+    MutableHandleFunction result);
+
 }  // namespace wasm
 }  // namespace js
 

@@ -372,8 +372,8 @@ namespace {
 // Builds and instantiates a module whose only defined function is an adapter,
 // along with the imports it needs, and emits the adapter's code.
 //
-// Lift/lower adapters subclass this to add their own logic. Eventually other
-// component builtins will subclass this with their own logic.
+// The adapters for lift/lower and the resource builtins subclass this to add
+// their own logic.
 //
 // Any OOM from emitting an instruction or local is deferred until 'finish()'
 // so that most codegen can ignore failure.
@@ -3084,6 +3084,118 @@ bool wasm::CreateLoweredFunction(
   }
   MOZ_ASSERT(!postReturnFuncIndex);
   return true;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+//
+// ResourceBuiltinBuilder.
+
+namespace {
+
+// Builds the adapter for a resource builtin, which calls the builtin module
+// function for it with the component instance and runtime resource type.
+class MOZ_STACK_CLASS ResourceBuiltinBuilder : public AdapterBuilder {
+ public:
+  explicit ResourceBuiltinBuilder(JSContext* cx) : AdapterBuilder(cx) {}
+
+  // `dtorIndex` is the function index of the destructor, if resource.drop
+  // should call one.
+  void emitBuiltin(ComponentResourceBuiltin::Kind kind,
+                   RuntimeResourceTypeIndex rt,
+                   mozilla::Maybe<uint32_t> dtorIndex);
+};
+
+}  // namespace
+
+// The code for each of the builtins is:
+//
+//   (func (param $rep i32) (result i32)
+//     ;; emitCheckMayLeave()
+//     (call $ComponentResourceNew (global.get $self) $rep (i32.const rt)))
+//
+//   (func (param $handle i32) (result i32)
+//     (call $ComponentResourceRep (global.get $self) $handle (i32.const rt)))
+//
+//   (func (param $handle i32)
+//     ;; emitCheckMayLeave()
+//     (call $ComponentResourceDrop (global.get $self) $handle (i32.const rt))
+//     ;; without a destructor
+//     drop
+//     ;; with a destructor
+//     (local.set $rep)
+//     (if (i64.ge_s (local.get $rep) (i64.const 0))
+//       (call $dtor (i32.wrap_i64 (local.get $rep)))))
+void ResourceBuiltinBuilder::emitBuiltin(ComponentResourceBuiltin::Kind kind,
+                                         RuntimeResourceTypeIndex rt,
+                                         mozilla::Maybe<uint32_t> dtorIndex) {
+  MOZ_ASSERT_IF(dtorIndex,
+                kind == ComponentResourceBuiltin::Kind::ResourceDrop);
+
+  // resource.rep is allowed when the instance may not leave.
+  if (kind != ComponentResourceBuiltin::Kind::ResourceRep) {
+    emitCheckMayLeave();
+  }
+
+  selfGet();
+  localGet(Local(0));
+  i32Const(int32_t(rt.index));
+  switch (kind) {
+    case ComponentResourceBuiltin::Kind::ResourceNew:
+      callBuiltin(Id::ComponentResourceNew);
+      break;
+    case ComponentResourceBuiltin::Kind::ResourceRep:
+      callBuiltin(Id::ComponentResourceRep);
+      break;
+    case ComponentResourceBuiltin::Kind::ResourceDrop:
+      callBuiltin(Id::ComponentResourceDrop);
+
+      if (!dtorIndex) {
+        // If we don't need to run a dtor, we're done.
+        op(Op::Drop);
+        break;
+      }
+
+      // Otherwise call the dtor for a non-negative rep.
+      Local rep = addLocal(ValType::I64);
+      localSet(rep);
+
+      // Skip negative reps which are borrows.
+      localGet(rep);
+      zero(ValType::I64);
+      op(Op::I64GeS);
+      block(Op::If);
+      {
+        callGuest(*dtorIndex, mozilla::Nothing(), [&]() {
+          localGet(rep);
+          op(Op::I32WrapI64);
+        });
+      }
+      end();
+      break;
+  }
+}
+
+bool wasm::CreateResourceBuiltinFunction(
+    JSContext* cx, Handle<WasmComponentInstanceObject*> instanceObj,
+    ComponentResourceBuiltin::Kind kind, RuntimeResourceTypeIndex rt,
+    const TypeDef& coreFuncType, HandleFunction dtor,
+    MutableHandleFunction result) {
+  ResourceBuiltinBuilder b(cx);
+  if (!b.init(instanceObj)) {
+    return false;
+  }
+  mozilla::Maybe<uint32_t> dtorIndex;
+  if (dtor) {
+    dtorIndex.emplace();
+    if (!b.importWasmFunc(dtor, dtorIndex.ptr())) {
+      return false;
+    }
+  }
+  if (!b.defineAdapterFuncWithType(coreFuncType)) {
+    return false;
+  }
+  b.emitBuiltin(kind, rt, dtorIndex);
+  return b.finish(result);
 }
 
 #endif  // ENABLE_WASM_COMPONENTS

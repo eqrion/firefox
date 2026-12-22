@@ -839,6 +839,94 @@ void* wasm::ComponentStringToJSString(Instance* instance, int32_t ptr,
 
 //////////////////////////////////////////////////////////////////////////////
 //
+// Resources.
+
+static ComponentInstance& InstanceFromSelfRef(void* selfRef) {
+  return AnyRef::fromCompiledCode(selfRef)
+      .toJSObject()
+      .as<WasmComponentInstanceObject>()
+      .instance();
+}
+
+// Gets the handle at `index`, trapping unless it has the resource type `rt`.
+static ComponentResourceHandle* GetResourceHandle(JSContext* cx,
+                                                  ComponentInstance& instance,
+                                                  int32_t index,
+                                                  RuntimeResourceTypeIndex rt) {
+  ComponentResourceHandle* handle = instance.handles().get(uint32_t(index));
+  if (!handle) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_BAD_HANDLE);
+    return nullptr;
+  }
+  if (*handle->rt != rt) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_WRONG_RESOURCE_TYPE);
+    return nullptr;
+  }
+  return handle;
+}
+
+// Adds a handle to the instance's table, returning its index, or NullHandle
+// after reporting an error.
+static uint32_t AddResourceHandle(JSContext* cx, ComponentInstance& instance,
+                                  ComponentResourceHandle&& values) {
+  uint32_t index;
+  if (!instance.handles().add(std::move(values), &index)) {
+    ReportOutOfMemory(cx);
+    return ComponentHandleTable::NullHandle;
+  }
+
+  if (index == ComponentHandleTable::NullHandle) {
+    ReportTrapError(cx, JSMSG_WASM_COMPONENT_TABLE_FULL);
+  }
+  return index;
+}
+
+int32_t wasm::ComponentResourceNew(Instance* instance, void* selfRef,
+                                   int32_t rep, int32_t rtIndex) {
+  MOZ_ASSERT(SASigComponentResourceNew.failureMode ==
+             FailureMode::FailOnNegI32);
+  ComponentResourceHandle value;
+  value.rt.emplace(uint32_t(rtIndex));
+  value.rep = rep;
+  uint32_t index = AddResourceHandle(
+      instance->cx(), InstanceFromSelfRef(selfRef), std::move(value));
+  return index ? int32_t(index) : -1;
+}
+
+int32_t wasm::ComponentResourceRep(Instance* instance, void* selfRef,
+                                   int32_t handle, int32_t rtIndex) {
+  MOZ_ASSERT(SASigComponentResourceRep.failureMode ==
+             FailureMode::FailOnInstanceFlag);
+  ComponentResourceHandle* value =
+      GetResourceHandle(instance->cx(), InstanceFromSelfRef(selfRef), handle,
+                        RuntimeResourceTypeIndex(uint32_t(rtIndex)));
+  if (!value) {
+    return instance->failBuiltin<int32_t>();
+  }
+  return value->rep;
+}
+
+int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
+                                    int32_t index, int32_t rtIndex) {
+  MOZ_ASSERT(SASigComponentResourceDrop.failureMode ==
+             FailureMode::FailOnInstanceFlag);
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  ComponentResourceHandle* handle =
+      GetResourceHandle(instance->cx(), componentInstance, index,
+                        RuntimeResourceTypeIndex(uint32_t(rtIndex)));
+  if (!handle) {
+    return instance->failBuiltin<int64_t>();
+  }
+
+  int32_t rep = handle->rep;
+  componentInstance.handles().remove(uint32_t(index));
+  // We return a 64-bit integer so that later we can signify borrowed handles
+  // which must not run dtors.
+  return int64_t(uint32_t(rep));
+}
+
+//////////////////////////////////////////////////////////////////////////////
+//
 // Traps and exceptions.
 
 int32_t wasm::ComponentTrap(Instance* instance, int32_t reason) {

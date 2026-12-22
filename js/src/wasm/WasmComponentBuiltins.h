@@ -173,6 +173,23 @@ void* ComponentStringToJSString(Instance* instance, int32_t ptr,
 
 //////////////////////////////////////////////////////////////////////////////
 //
+// Resources.
+
+// These all take the WasmComponentInstanceObject as `selfRef`, and `rtIndex` is
+// a RuntimeResourceTypeIndex. They trap where the canonical ABI does.
+
+// The canonical ABI's resource.new and resource.rep.
+int32_t ComponentResourceNew(Instance* instance, void* selfRef, int32_t rep,
+                             int32_t rtIndex);
+int32_t ComponentResourceRep(Instance* instance, void* selfRef,
+                             int32_t handleIndex, int32_t rtIndex);
+// The canonical ABI's resource.drop, except for calling the destructor. Returns
+// the zero-extended rep to call the destructor with.
+int64_t ComponentResourceDrop(Instance* instance, void* selfRef,
+                              int32_t handleIndex, int32_t rtIndex);
+
+//////////////////////////////////////////////////////////////////////////////
+//
 // Traps and exceptions.
 
 // Reasons for ComponentTrap. We could add new cases to wasm::Trap for each of

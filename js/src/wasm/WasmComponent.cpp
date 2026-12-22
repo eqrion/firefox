@@ -1991,6 +1991,44 @@ void ComponentInstance::setLiftCallEnteredGuest(bool entered) {
       entered;
 }
 
+bool ComponentHandleTable::add(ComponentResourceHandle&& handle,
+                               uint32_t* index) {
+  if (!free_.empty()) {
+    *index = free_.popCopy();
+    entries_[*index] = std::move(handle);
+    return true;
+  }
+
+  if (entries_.length() > MaxLength) {
+    *index = 0;
+    return true;
+  }
+
+  // Always ensure 'free_' has enough capacity for all 'entries_' so that in
+  // the worst case they are all freed, the freeing is infallible.
+  // TODO(wasm-cm): is this the right trade off?
+  if (!free_.reserve(entries_.length())) {
+    return false;
+  }
+
+  *index = entries_.length();
+  return entries_.append(std::move(handle));
+}
+
+ComponentResourceHandle* ComponentHandleTable::get(uint32_t index) {
+  if (index == 0 || index >= entries_.length() || entries_[index].isFree()) {
+    return nullptr;
+  }
+  return &entries_[index];
+}
+
+void ComponentHandleTable::remove(uint32_t index) {
+  MOZ_ASSERT(get(index));
+  entries_[index] = ComponentResourceHandle();
+  // `add` ensures that this is infallible.
+  free_.infallibleAppend(index);
+}
+
 // The JS-API's "find an accessor".
 [[nodiscard]] static bool FindAccessor(JSContext* cx, HandleObject target,
                                        HandleId key, bool getter,
@@ -2513,6 +2551,48 @@ bool ComponentInstance::getLoweredFunc(JSContext* cx,
   return true;
 }
 
+bool ComponentInstance::getResourceBuiltinFunc(
+    JSContext* cx, ComponentInstantiation& instantiation,
+    uint32_t coreFuncIndex, const ComponentResourceBuiltin& builtin,
+    MutableHandleValue val) {
+  JS::RootedVector<JSObject*>& loweredFuncs = instantiation.loweredFuncs;
+  if (loweredFuncs[coreFuncIndex]) {
+    val.setObject(*loweredFuncs[coreFuncIndex]);
+    return true;
+  }
+
+  // Get the optional dtor function if this is a drop for a defined resource
+  // type.
+  const ComponentType& resourceType = builtin.resourceType();
+  RootedFunction dtor(cx);
+  if (builtin.kind() == ComponentResourceBuiltin::Kind::ResourceDrop &&
+      resourceType.kind() == ComponentTypeKind::Resource) {
+    mozilla::Maybe<uint32_t> dtorIndex = resourceType.asResource().dtorIndex();
+    if (dtorIndex) {
+      RootedValue dtorValue(cx);
+      if (!getCoreItemJSValue(
+              cx, instantiation,
+              ComponentSortIndex(ComponentSort::CoreFunction, *dtorIndex),
+              &dtorValue)) {
+        return false;
+      }
+      dtor = &dtorValue.toObject().as<JSFunction>();
+    }
+  }
+
+  Rooted<WasmComponentInstanceObject*> instanceObj(cx, object());
+  RootedFunction result(cx);
+  if (!CreateResourceBuiltinFunction(
+          cx, instanceObj, builtin.kind(),
+          component_->runtimeResourceTypeIndex(resourceType),
+          component_->getTypeForCoreFunc(coreFuncIndex), dtor, &result)) {
+    return false;
+  }
+  loweredFuncs[coreFuncIndex].set(result);
+  val.setObject(*result);
+  return true;
+}
+
 bool ComponentInstance::getCoreItemJSValue(
     JSContext* cx, ComponentInstantiation& instantiation,
     ComponentSortIndex sortIndex, MutableHandleValue val) {
@@ -2530,9 +2610,9 @@ bool ComponentInstance::getCoreItemJSValue(
                               val);
       }
 
-      // TODO(wasm-cm): Resource builtins just trap for now.
-      return GenerateDummyLoweredFunc(
-          cx, &component_->getTypeForCoreFunc(sortIndex.index), val);
+      return getResourceBuiltinFunc(
+          cx, instantiation, sortIndex.index,
+          desc.payload().as<ComponentResourceBuiltin>(), val);
     }
     case ComponentItem::ItemKind::Alias: {
       MOZ_RELEASE_ASSERT(item.aliasKind() == ComponentAliasKind::CoreExport);
@@ -2642,7 +2722,8 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
   }
 
   if (!instantiation.instanceValues.resize(component_->instances().length()) ||
-      !instantiation.loweredFuncs.resize(component_->coreFuncs().length())) {
+      !instantiation.loweredFuncs.resize(component_->coreFuncs().length()) ||
+      !handles_.init()) {
     ReportOutOfMemory(cx);
     return false;
   }
