@@ -384,6 +384,7 @@ class MOZ_STACK_CLASS AdapterBuilder {
   Rooted<ImportValues> imports_;
   uint32_t adapterFuncIndex_ = UINT32_MAX;
   uint32_t liftCallEnteredGuestGlobal_ = UINT32_MAX;
+  uint32_t mayLeaveGlobal_ = UINT32_MAX;
   uint32_t numParams_ = 0;
   ValTypeVector locals_;
   Bytes code_;
@@ -416,6 +417,10 @@ class MOZ_STACK_CLASS AdapterBuilder {
       Handle<WasmComponentInstanceObject*> instanceObj);
   [[nodiscard]] bool addLiftCallEnteredGuestGlobal(
       Handle<WasmComponentInstanceObject*> instanceObj);
+
+  // Imports a global object of the component instance.
+  [[nodiscard]] bool importGlobal(WasmGlobalObject* global,
+                                  uint32_t* globalIndex);
 
   JSContext* cx() const { return cx_; }
 
@@ -629,6 +634,16 @@ class MOZ_STACK_CLASS AdapterBuilder {
   // bytes at `ptr` are in memory.
   void emitCheckRange(Local ptr, Local count, uint32_t elemSize,
                       uint32_t alignment);
+
+  // Sets the canonical ABI's may_leave, which is cleared while calling realloc
+  // and post-return.
+  void emitSetMayLeave(bool mayLeave);
+  // Traps unless may_leave is set:
+  //
+  //   (if (i32.eqz (global.get $mayLeave))
+  //     (call $ComponentTrap (i32.const MayNotLeave))
+  //     unreachable)
+  void emitCheckMayLeave();
 };
 
 }  // namespace
@@ -653,6 +668,10 @@ bool AdapterBuilder::init(Handle<WasmComponentInstanceObject*> instanceObj) {
     return false;
   }
 
+  if (!importGlobal(instanceObj->instance().mayLeaveGlobal(),
+                    &mayLeaveGlobal_)) {
+    return false;
+  }
   return true;
 }
 
@@ -674,17 +693,21 @@ bool AdapterBuilder::addSelfInstanceGlobal(
 
 bool AdapterBuilder::addLiftCallEnteredGuestGlobal(
     Handle<WasmComponentInstanceObject*> instanceObj) {
-  Rooted<WasmGlobalObject*> enteredGuest(
-      cx_, instanceObj->instance().liftCallEnteredGuestGlobal());
-  liftCallEnteredGuestGlobal_ = codeMeta_->globals.length();
+  return importGlobal(instanceObj->instance().liftCallEnteredGuestGlobal(),
+                      &liftCallEnteredGuestGlobal_);
+}
+
+bool AdapterBuilder::importGlobal(WasmGlobalObject* global,
+                                  uint32_t* globalIndex) {
+  Rooted<WasmGlobalObject*> globalObj(cx_, global);
+  *globalIndex = codeMeta_->globals.length();
   if (!moduleMeta_->addImportedGlobal(
-          GlobalType(ValType::I32, /*isMutable=*/true), CacheableName(),
+          GlobalType(global->type(), global->isMutable()), CacheableName(),
           CacheableName()) ||
-      !imports_.get().appendGlobal(enteredGuest)) {
+      !imports_.get().appendGlobal(globalObj)) {
     ReportOutOfMemory(cx_);
     return false;
   }
-
   return true;
 }
 
@@ -1163,6 +1186,19 @@ void AdapterBuilder::emitCheckRange(Local ptr, Local count, uint32_t elemSize,
   callBuiltin(Id::ComponentCheckRange);
 }
 
+void AdapterBuilder::emitSetMayLeave(bool mayLeave) {
+  i32Const(mayLeave);
+  globalSet(mayLeaveGlobal_);
+}
+
+void AdapterBuilder::emitCheckMayLeave() {
+  globalGet(mayLeaveGlobal_);
+  op(Op::I32Eqz);
+  block(Op::If);
+  trap(AdapterTrap::MayNotLeave);
+  end();
+}
+
 //////////////////////////////////////////////////////////////////////////////
 //
 // LiftLowerBuilder.
@@ -1231,8 +1267,10 @@ class MOZ_STACK_CLASS LiftLowerBuilder : public AdapterBuilder {
   // Calls realloc, with `emitOld` emitting its first two arguments, and stores
   // the result in `ptr`. This is written `(realloc ...)` in comments:
   //
+  //   (global.set $mayLeave (i32.const 0))
   //   (local.set $ptr (call $realloc old-ptr old-size (i32.const alignment)
   //                                  (local.get $newSize)))
+  //   (global.set $mayLeave (i32.const 1))
   template <typename F>
   void emitRealloc(F emitOld, int32_t alignment, Local newSize, Local ptr);
   // Allocate new memory in the guest (calls `realloc` with null old pointer).
@@ -1342,8 +1380,11 @@ bool LiftLowerBuilder::importCanonOpts(
 //                                (i32.const align))
 //     ;; ToJSValue for the result, from $result or the memory it points to
 //     (local.set $jsResult ...)
-//     ;; callGuest, if there is a post-return
+//     ;; if there is a post-return
+//     (global.set $mayLeave (i32.const 0))
+//     ;; callGuest
 //     (call $post-return $result)
+//     (global.set $mayLeave (i32.const 1))
 //     ;; for a `result`, where emitToJSValueResultUnwrapped set $isError
 //     (if $isError
 //       (global.set $enteredGuest (i32.const 0))
@@ -1463,11 +1504,13 @@ bool LiftLowerBuilder::emitLiftAdapter(
 
   // Call the post return function, if any.
   if (postReturnFuncIndex) {
+    emitSetMayLeave(false);
     callGuest(*postReturnFuncIndex, mozilla::Nothing(), [&]() {
       if (calleeResultType) {
         localGet(calleeResult);
       }
     });
+    emitSetMayLeave(true);
   }
 
   // If the lifted function returns result, we need to see if the result was an
@@ -1539,6 +1582,7 @@ bool LiftLowerBuilder::emitToJSValueResultUnwrapped(const ComponentType& type,
 // calls the host function with one externref for each parameter:
 //
 //   (func (param flat-param)* (param $retptr i32)? (result flat-result)?
+//     ;; emitCheckMayLeave()
 //     ;; with more than MaxFlatParams flat params, the only flat param
 //     ;; points to the params
 //     (call $ComponentCheckRange $ptr (i32.const 1) (i32.const size)
@@ -1573,6 +1617,8 @@ bool LiftLowerBuilder::emitLowerAdapter(
   const FlattenedFuncType& flattenedFuncType =
       loweredFunc.coreFlattenedFuncType;
   const FuncType& coreFuncType = flattenedFuncType.coreFuncTypeDef->funcType();
+
+  emitCheckMayLeave();
 
   // If there are too many params, they get passed as a tuple stored in memory.
   mozilla::Maybe<ComponentType> paramTuple;
@@ -1911,12 +1957,14 @@ template <typename F>
 void LiftLowerBuilder::emitRealloc(F emitOld, int32_t alignment, Local newSize,
                                    Local ptr) {
   MOZ_ASSERT(realloc_ != UINT32_MAX);
+  emitSetMayLeave(false);
   callGuest(realloc_, mozilla::Some(ValType::I32), [&]() {
     emitOld();
     i32Const(alignment);
     localGet(newSize);
   });
   localSet(ptr);
+  emitSetMayLeave(true);
 }
 
 void LiftLowerBuilder::emitAllocate(int32_t alignment, Local size, Local ptr) {

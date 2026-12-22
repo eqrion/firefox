@@ -183,6 +183,7 @@ enum class AdapterTrap : int32_t {
   UncaughtException,
   ImportException,
   BadDiscriminant,
+  MayNotLeave,
 };
 
 // Traps for the given AdapterTrap reason. Always fails.

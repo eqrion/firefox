@@ -1979,6 +1979,7 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   TraceEdge(trc, &object_, "wasm component instance object");
   coreInstanceExports_.trace(trc);
   TraceEdge(trc, &liftCallEnteredGuestGlobal_, "entered guest global");
+  TraceEdge(trc, &mayLeaveGlobal_, "may leave global");
 }
 
 bool ComponentInstance::liftCallEnteredGuest() const {
@@ -2621,6 +2622,12 @@ bool ComponentInstance::init(JSContext* cx, HandleObject importObj,
   liftCallEnteredGuestGlobal_ =
       WasmGlobalObject::create(cx, zero, /*isMutable=*/true, nullptr);
   if (!liftCallEnteredGuestGlobal_) {
+    return false;
+  }
+  RootedVal one(cx, Val(uint32_t(1)));
+  mayLeaveGlobal_ =
+      WasmGlobalObject::create(cx, one, /*isMutable=*/true, nullptr);
+  if (!mayLeaveGlobal_) {
     return false;
   }
 

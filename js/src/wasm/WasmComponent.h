@@ -1395,6 +1395,12 @@ class ComponentInstance {
   // it's own TODO.
   HeapPtr<WasmGlobalObject*> liftCallEnteredGuestGlobal_;
 
+  // A mutable i32 global that is the canonical ABI's may_leave flag. It is
+  // cleared while an adapter calls realloc or post-return, during which the
+  // instance traps if it calls an import. Every
+  // adapter module imports it.
+  HeapPtr<WasmGlobalObject*> mayLeaveGlobal_;
+
   // Only WasmComponentInstanceObject can call the private trace function.
   friend class js::WasmComponentInstanceObject;
   void tracePrivate(JSTracer* trc);
@@ -1483,6 +1489,8 @@ class ComponentInstance {
   }
   bool liftCallEnteredGuest() const;
   void setLiftCallEnteredGuest(bool entered);
+
+  WasmGlobalObject* mayLeaveGlobal() const { return mayLeaveGlobal_; }
 
   // Gets the exports object of a core instance, or null if the index is out of
   // range.

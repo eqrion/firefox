@@ -853,6 +853,9 @@ int32_t wasm::ComponentTrap(Instance* instance, int32_t reason) {
     case AdapterTrap::BadDiscriminant:
       ReportTrapError(instance->cx(), JSMSG_WASM_COMPONENT_BAD_DISCRIMINANT);
       break;
+    case AdapterTrap::MayNotLeave:
+      ReportTrapError(instance->cx(), JSMSG_WASM_COMPONENT_MAY_NOT_LEAVE);
+      break;
   }
   return -1;
 }

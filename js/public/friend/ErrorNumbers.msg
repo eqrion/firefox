@@ -505,6 +505,7 @@ MSG_DEF(JSMSG_WASM_COMPONENT_LIST_TOO_LONG, 0, JSEXN_TYPEERR,  "list is too long
 MSG_DEF(JSMSG_WASM_COMPONENT_LIST_TOO_LARGE, 0, JSEXN_WASMRUNTIMEERROR, "list is too large")
 MSG_DEF(JSMSG_WASM_COMPONENT_BAD_DISCRIMINANT, 0, JSEXN_WASMRUNTIMEERROR, "invalid variant discriminant")
 MSG_DEF(JSMSG_WASM_COMPONENT_STRING_TOO_LONG, 0, JSEXN_WASMRUNTIMEERROR, "string is too long")
+MSG_DEF(JSMSG_WASM_COMPONENT_MAY_NOT_LEAVE, 0, JSEXN_WASMRUNTIMEERROR, "component instance cannot be left during realloc or post-return")
 MSG_DEF(JSMSG_WASM_NO_TRANSFER,        0, JSEXN_TYPEERR,     "cannot transfer WebAssembly ArrayBuffer")
 MSG_DEF(JSMSG_WASM_TEXT_FAIL,          1, JSEXN_SYNTAXERR,   "wasm text error: {0}")
 MSG_DEF(JSMSG_WASM_MISSING_MAXIMUM,    0, JSEXN_TYPEERR,     "'shared' is true but maximum is not specified")
