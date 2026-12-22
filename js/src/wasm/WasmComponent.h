@@ -1502,19 +1502,50 @@ class ComponentInstance {
   friend class js::WasmComponentInstanceObject;
   void tracePrivate(JSTracer* trc);
 
+  // Where imports are being read from. Either the original imports object or
+  // a nested imported instance. Tracks the resource types imported in this
+  // scope so that we can lookup [method]/[constructor]/etc from the
+  // constructor object.
+  struct ImportScope {
+    using ResourceTypeMap =
+        mozilla::HashMap<mozilla::Span<const char>, RuntimeResourceTypeIndex,
+                         NameHasher, SystemAllocPolicy>;
+
+    // The object that imports are read from. May be null if an imports object
+    // is not needed.
+    HandleObject object;
+
+    // Whether imports can be builtins (only true on the root).
+    bool resolveBuiltins;
+
+    // The resource types imported so far in this scope, by name. The names of
+    // [constructor], [method] and [static] imports refer to these.
+    ResourceTypeMap resourceTypes;
+
+    ImportScope(HandleObject object, bool resolveBuiltins)
+        : object(object), resolveBuiltins(resolveBuiltins) {}
+
+    RuntimeResourceTypeIndex resourceType(
+        mozilla::Span<const char> label) const {
+      auto p = resourceTypes.lookup(label);
+      MOZ_RELEASE_ASSERT(
+          p, "validation requires a preceding resource type import");
+      return p->value();
+    }
+  };
+
   // The JS-API's "read the imports".
   [[nodiscard]] bool readImports(JSContext* cx,
                                  ComponentInstantiation& instantiation,
                                  HandleObject importObj);
 
-  // The JS-API's "read an import" from `importObj`.
+  // The JS-API's "read an import" from `scope`.
   //
   // `result` is null for a type, and for a function that should trap when it
   // is called.
-  [[nodiscard]] bool readImport(JSContext* cx, HandleObject importObj,
+  [[nodiscard]] bool readImport(JSContext* cx, ImportScope& scope,
                                 const ComponentName& name,
                                 const ComponentExternDesc& desc,
-                                bool resolveBuiltins,
                                 MutableHandleObject result);
   // Gets the imported value for an item, following export aliases if they lead
   // to an import.

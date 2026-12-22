@@ -21,7 +21,9 @@
 #  include "js/PropertyAndElement.h"
 #  include "threading/ExclusiveData.h"
 #  include "util/Text.h"
+#  include "vm/BoundFunctionObject.h"
 #  include "vm/GlobalObject.h"
+#  include "vm/JSFunction.h"
 #  include "vm/MutexIDs.h"
 #  include "vm/ObjectOperations.h"
 #  include "wasm/WasmComponentAdapter.h"
@@ -2170,6 +2172,65 @@ static bool NeedsImportsObject(const Component& component) {
   return false;
 }
 
+// Wraps a callable so that the first argument becomes the receiver. This uses
+// the Function.prototype.call.bind trick that we have fast paths for.
+//
+// See "Wasm Function.prototype.call.bind optimization" in WasmInstance.cpp.
+static JSObject* WrapHostResourceMethod(JSContext* cx, HandleObject method) {
+  // Function.prototype.call could have been replaced by content, so make a
+  // fresh version.
+  RootedObject call(
+      cx, NewNativeFunction(cx, fun_call, 1, cx->names().call.toHandle()));
+  if (!call) {
+    return nullptr;
+  }
+
+  // Bind the 'method' to 'Function.prototype.call'. This creates a function
+  // that when called will invoke 'method' with the first param as the receiver
+  // and the rest as params.
+  RootedValue boundThis(cx, ObjectValue(*method));
+  return BoundFunctionObject::functionBindImpl(
+      cx, call, boundThis.address(), /*argc=*/1, /*maybeBound=*/nullptr);
+}
+
+static constexpr size_t HostResourceConstructorSlot_Ctor = 0;
+
+// The wrapper function for 'WrapHostResourceConstructor'.
+static bool HostResourceConstructor(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedValue ctor(cx, args.callee().as<JSFunction>().getExtendedSlot(
+                           HostResourceConstructorSlot_Ctor));
+  ConstructArgs ctorArgs(cx);
+  if (!FillArgumentsFromArraylike(cx, ctorArgs, args)) {
+    return false;
+  }
+  RootedObject result(cx);
+  if (!Construct(cx, ctor, ctorArgs, ctor, &result)) {
+    return false;
+  }
+  args.rval().setObject(*result);
+  return true;
+}
+
+// Wraps a constructor function so that calls become constructs and the
+// constructed value is returned as a result.
+//
+// This is needed because otherwise wasm imports call functions by default and
+// constructors will fail this way.
+//
+// TODO(wasm-cm): Make this wrapper faster, like WrapHostResourceMethod.
+static JSObject* WrapHostResourceConstructor(JSContext* cx, HandleObject ctor) {
+  JSFunction* wrapper =
+      NewNativeFunction(cx, HostResourceConstructor, 0, nullptr,
+                        gc::AllocKind::FUNCTION_EXTENDED);
+  if (!wrapper) {
+    return nullptr;
+  }
+  wrapper->initExtendedSlot(HostResourceConstructorSlot_Ctor,
+                            ObjectValue(*ctor));
+  return wrapper;
+}
+
 static bool ReportBadImportType(JSContext* cx, Handle<JSAtom*> name,
                                 const char* expected) {
   UniqueChars nameChars = AtomToPrintableString(cx, name);
@@ -2197,20 +2258,19 @@ bool ComponentInstance::readImports(JSContext* cx,
     return false;
   }
 
+  ImportScope scope(importObj, /*resolveBuiltins=*/true);
   for (size_t i = 0; i < component_->imports().length(); i++) {
     const ComponentImport& imp = component_->imports()[i];
-    if (!readImport(cx, importObj, imp.name(), imp.externDesc(),
-                    /*resolveBuiltins=*/true, importValues[i])) {
+    if (!readImport(cx, scope, imp.name(), imp.externDesc(), importValues[i])) {
       return false;
     }
   }
   return true;
 }
 
-bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
+bool ComponentInstance::readImport(JSContext* cx, ImportScope& scope,
                                    const ComponentName& name,
                                    const ComponentExternDesc& desc,
-                                   bool resolveBuiltins,
                                    MutableHandleObject result) {
   using Annot = ComponentNameAnnotation;
 
@@ -2230,7 +2290,7 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
   RootedId nameId(cx, AtomToId(jsName));
   RootedValue value(cx);
   mozilla::Maybe<std::string_view> jsGlobalPath;
-  if (resolveBuiltins) {
+  if (scope.resolveBuiltins) {
     jsGlobalPath = JSGlobalBuiltinPath(*component_, name);
   }
 
@@ -2254,13 +2314,19 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
       }
       RuntimeResourceTypeIndex rt = component_->runtimeResourceTypeIndex(type);
 
+      // Track what resource type the import name refers to.
+      if (!scope.resourceTypes.putNew(name.name.utf8Bytes(), rt)) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+
       // Check if we've already read an import. This can happen with multiple
       // type imports that are 'eq' bound.
       if (hostResourceCtor(rt)) {
         return true;
       }
 
-      if (!readValue(importObj)) {
+      if (!readValue(scope.object)) {
         return false;
       }
 
@@ -2273,7 +2339,7 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
       return true;
     }
     case ComponentSort::Instance: {
-      if (!readValue(importObj)) {
+      if (!readValue(scope.object)) {
         return false;
       }
 
@@ -2293,6 +2359,11 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
         return false;
       }
 
+      // The imported instance is read in a fresh scope that doesn't get
+      // builtins and tracks its own resource types.
+      ImportScope instanceScope(importedInstanceObj,
+                                /*resolveBuiltins=*/false);
+
       RootedObject exportObj(cx);
       RootedValue exportValue(cx);
       RootedId exportId(cx);
@@ -2300,8 +2371,7 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
            desc.asInstance().asInstance().exports()) {
         // Get the instance's exported value by doing "read the import" on the
         // imported instance.
-        if (!readImport(cx, importedInstanceObj, exp.name, exp.desc,
-                        /*resolveBuiltins=*/false, &exportObj)) {
+        if (!readImport(cx, instanceScope, exp.name, exp.desc, &exportObj)) {
           return false;
         }
 
@@ -2330,26 +2400,59 @@ bool ComponentInstance::readImport(JSContext* cx, HandleObject importObj,
     }
     case ComponentSort::Func: {
       ComponentNameAnnotations annots = name.annotations;
-      if (annots.contains(Annot::Constructor) ||
-          annots.contains(Annot::Method) || annots.contains(Annot::Static)) {
-        JS_ReportErrorASCII(cx,
-                            "resource function imports are not supported yet");
-        return false;
+      bool isConstructor = annots.contains(Annot::Constructor);
+      bool isMethod = annots.contains(Annot::Method);
+      bool isStatic = annots.contains(Annot::Static);
+      bool isGetter = annots.contains(Annot::Get);
+      bool isSetter = annots.contains(Annot::Set);
+
+      // If this is a constructor, static, or method, then we lookup on the
+      // constructor or prototype that the resource type was imported with.
+      RootedObject lookupTarget(cx, scope.object);
+      if (isConstructor || isMethod || isStatic) {
+        lookupTarget =
+            hostResourceCtor(scope.resourceType(name.resourceName()));
+        MOZ_ASSERT(lookupTarget);
+
+        if (isMethod) {
+          RootedValue proto(cx);
+          if (!GetProperty(cx, lookupTarget, lookupTarget,
+                           cx->names().prototype, &proto)) {
+            return false;
+          }
+          if (!proto.isObject()) {
+            return ReportBadImportType(cx, jsName, "method of a class");
+          }
+          lookupTarget = &proto.toObject();
+        }
       }
 
-      bool isGetter = annots.contains(Annot::Get);
-      if (isGetter || annots.contains(Annot::Set)) {
-        if (!FindAccessor(cx, importObj, nameId, isGetter, &value)) {
+      if (isConstructor) {
+        value.setObject(*lookupTarget);
+      } else if (isGetter || isSetter) {
+        if (!FindAccessor(cx, lookupTarget, nameId, isGetter, &value)) {
           return false;
         }
-      } else if (!readValue(importObj)) {
+      } else if (!readValue(lookupTarget)) {
         return false;
       }
 
-      if (IsCallable(value)) {
-        result.set(&value.toObject());
+      // If the import isn't callable, return null and the import will trap
+      // if called.
+      bool canCall = isConstructor ? IsConstructor(value) : IsCallable(value);
+      if (!canCall) {
+        return true;
       }
-      return true;
+
+      RootedObject callable(cx, &value.toObject());
+      if (isConstructor) {
+        result.set(WrapHostResourceConstructor(cx, callable));
+      } else if (isMethod) {
+        result.set(WrapHostResourceMethod(cx, callable));
+      } else {
+        result.set(callable);
+      }
+      return !!result;
     }
     default: {
       MOZ_CRASH("NYI");

@@ -377,36 +377,48 @@ const casingValues = new WebAssembly.ComponentInstance(casingComponent).exports;
     (import "f" (external-id "external f") (func $f (result u32)))
     (import "i" (external-id "Some:Instance") (instance $i
       (export "g" (external-id "external g") (func (result u32)))))
+    (import "r" (external-id "the-resource") (type $r (sub resource)))
+    (import "[constructor]r" (external-id "unused") (func $new-r (result (own $r))))
     (alias export $i "g" (func $g))
     (core func $f' (canon lower (func $f)))
     (core func $g' (canon lower (func $g)))
+    (core func $new-r' (canon lower (func $new-r)))
     (core module $m
       (import "" "f" (func $f (result i32)))
       (import "" "g" (func $g (result i32)))
+      (import "" "new-r" (func $new-r (result i32)))
       (func (export "f") (result i32) (call $f))
-      (func (export "g") (result i32) (call $g)))
+      (func (export "g") (result i32) (call $g))
+      (func (export "new-r") (result i32) (call $new-r)))
     (core instance $m (instantiate $m (with "" (instance
       (export "f" (func $f'))
-      (export "g" (func $g'))))))
+      (export "g" (func $g'))
+      (export "new-r" (func $new-r'))))))
     (func $ef (result u32) (canon lift (core func $m "f")))
     (func $eg (result u32) (canon lift (core func $m "g")))
+    (func $er (result (own $r)) (canon lift (core func $m "new-r")))
     (export "plain-f" (external-id "Exported F") (func $ef))
     (export "plain-g" (func $eg))
+    (export "new-r" (external-id "new r") (func $er))
     (core module $empty)
     (export "my-module" (external-id "My Module") (core module $empty))
   )`));
 
+  class R {}
   const log = [];
   const imports = {
     f: () => 100,
     "external f": () => 1,
     "Some:Instance": { g: () => 200, "external g": () => 2 },
+    r: class {},
+    "the-resource": R,
   };
   const { exports } = new WebAssembly.ComponentInstance(component,
                                                         loggingImports(imports, log));
-  assertDeepEq(log, ["external f", "Some:Instance"]);
-  assertDeepEq(Reflect.ownKeys(exports), ["Exported F", "plainG", "My Module"]);
+  assertDeepEq(log, ["external f", "Some:Instance", "the-resource"]);
+  assertDeepEq(Reflect.ownKeys(exports), ["Exported F", "plainG", "new r", "My Module"]);
   assertEq(exports["Exported F"](), 1);
   assertEq(exports.plainG(), 2);
+  assertEq(exports["new r"]() instanceof R, true);
   assertEq(exports["My Module"] instanceof WebAssembly.Module, true);
 }

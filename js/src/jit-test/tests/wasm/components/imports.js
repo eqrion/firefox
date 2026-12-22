@@ -179,3 +179,57 @@ for (const imports of [undefined, null, 42, "s"]) {
     lookupComponent, { alpha: lookupFuncs.alpha, bravo: lookupFuncs.bravo }).exports;
   assertThrowsInstanceOf(run2, WebAssembly.RuntimeError);
 }
+
+// Resource imports.
+
+// `[constructor]` imports are taken from the resource type import, not read
+// from the imports object. Bound constructors are constructors.
+{
+  class R {}
+  const component = new WebAssembly.Component(wasmTextToBinary(`(component
+    (import "plain" (func $plain (param "x" u32) (result u32)))
+    (import "r" (type $r (sub resource)))
+    (import "[constructor]r" (func $make (result (own $r))))
+    (core func $plain' (canon lower (func $plain)))
+    (core func $make' (canon lower (func $make)))
+    (core module $m
+      (import "" "plain" (func $plain (param i32) (result i32)))
+      (import "" "make" (func $make (result i32)))
+      (func (export "call-plain") (param i32) (result i32) (call $plain (local.get 0)))
+      (func (export "make") (result i32) (call $make)))
+    (core instance $i (instantiate $m (with "" (instance
+      (export "plain" (func $plain'))
+      (export "make" (func $make'))))))
+    (func $call-plain (param "x" u32) (result u32) (canon lift (core func $i "call-plain")))
+    (func $make-export (result (own $r)) (canon lift (core func $i "make")))
+    (export "call-plain" (func $call-plain))
+    (export "make" (func $make-export))
+  )`));
+
+  const log = [];
+  const { make } = new WebAssembly.ComponentInstance(
+    component, loggingImports({ plain: x => x, R, "[constructor]r": () => {} }, log)).exports;
+  assertDeepEq(log, ["get plain", "get R"]);
+  assertEq(make() instanceof R, true);
+
+  const bound = new WebAssembly.ComponentInstance(component, { plain: x => x, R: R.bind(null) });
+  assertEq(bound.exports.make() instanceof R, true);
+}
+
+// A non-constructor for a `[constructor]` import links a function that traps
+// when called.
+for (const R of [() => ({}), (() => {}).bind(null), Math.abs, ({ m() {} }).m]) {
+  const { make } = new WebAssembly.ComponentInstance(
+    new WebAssembly.Component(wasmTextToBinary(`(component
+      (import "r" (type $r (sub resource)))
+      (import "[constructor]r" (func $make (result (own $r))))
+      (core func $make' (canon lower (func $make)))
+      (core module $m
+        (import "" "make" (func $make (result i32)))
+        (func (export "make") (result i32) (call $make)))
+      (core instance $i (instantiate $m (with "" (instance (export "make" (func $make'))))))
+      (func $make-export (result (own $r)) (canon lift (core func $i "make")))
+      (export "make" (func $make-export))
+    )`)), { R }).exports;
+  assertThrowsInstanceOf(make, WebAssembly.RuntimeError);
+}

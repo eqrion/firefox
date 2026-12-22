@@ -128,6 +128,46 @@ for (const builtins of [["bogus", "js/global"],
   assertDeepEq(log, []);
 }
 
+// A global class can be imported as a resource with a constructor and methods.
+{
+  const { run } = new WebAssembly.ComponentInstance(new WebAssembly.Component(
+    wasmTextToBinary(`(component
+      (import "wasm:js/global" (instance $g
+        (export "map" (type $map (sub resource)))
+        (export "[constructor]map" (func (result (own $map))))
+        (export "[method]map.set" (func (param "self" (borrow $map)) (param "k" u32) (param "v" u32)))
+        (export "[method]map.get" (func (param "self" (borrow $map)) (param "k" u32) (result u32)))))
+      (alias export $g "map" (type $map))
+      (alias export $g "[constructor]map" (func $new))
+      (alias export $g "[method]map.set" (func $set))
+      (alias export $g "[method]map.get" (func $get))
+      (core func $new' (canon lower (func $new)))
+      (core func $set' (canon lower (func $set)))
+      (core func $get' (canon lower (func $get)))
+      (core func $drop (canon resource.drop $map))
+      (core module $m
+        (import "" "new" (func $new (result i32)))
+        (import "" "set" (func $set (param i32 i32 i32)))
+        (import "" "get" (func $get (param i32 i32) (result i32)))
+        (import "" "drop" (func $drop (param i32)))
+        (func (export "run") (param i32 i32) (result i32)
+          (local $h i32) (local $r i32)
+          (local.set $h (call $new))
+          (call $set (local.get $h) (local.get 0) (local.get 1))
+          (local.set $r (call $get (local.get $h) (local.get 0)))
+          (call $drop (local.get $h))
+          (local.get $r)))
+      (core instance $m (instantiate $m (with "" (instance
+        (export "new" (func $new'))
+        (export "set" (func $set'))
+        (export "get" (func $get'))
+        (export "drop" (func $drop))))))
+      (func (export "run") (param "k" u32) (param "v" u32) (result u32)
+        (canon lift (core func $m "run")))
+    )`), enabled)).exports;
+  assertEq(run(1, 42), 42);
+}
+
 // Paths below wasm:js/global are projections off of the global object, with
 // one Get per segment at instantiation.
 {
