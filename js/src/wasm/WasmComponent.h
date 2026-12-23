@@ -1172,6 +1172,9 @@ class Component : public JS::WasmComponent {
   // The JS-API builtins enabled for imports.
   ComponentBuiltins builtins_;
 
+  // The arguments the component was compiled with.
+  SharedCompileArgs compileArgs_;
+
   // The resource types that the component imports or defines, without
   // duplicates. Indexed by RuntimeResourceTypeIndex.
   ComponentTypeVector runtimeResourceTypes_;
@@ -1232,6 +1235,11 @@ class Component : public JS::WasmComponent {
 
   const ComponentBuiltins& builtins() const { return builtins_; }
   void setBuiltins(const ComponentBuiltins& builtins) { builtins_ = builtins; }
+
+  const ScriptedCaller& scriptedCaller() const {
+    return compileArgs_->scriptedCaller;
+  }
+  void setCompileArgs(const CompileArgs& args) { compileArgs_ = &args; }
 
   // --------------------------------------------------------------------------
   // Accessors and adders for each index space

@@ -1205,6 +1205,7 @@ SharedComponent wasm::CompileComponent(
   }
 
   c->setBuiltins(args.features.componentBuiltins);
+  c->setCompileArgs(args);
   return c;
 }
 #endif  // ENABLE_WASM_COMPONENTS
