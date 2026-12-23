@@ -75,6 +75,28 @@ inline DefinitionKind CoreSortFromComponentSort(ComponentSort sort) {
   return DefinitionKind(uint8_t(sort) & ~0xc0);
 }
 
+// Validation requires that all resource types transitively used in the type of
+// an export are introduced by a preceding import or export.
+//
+// Visibility tracks how a type or func index was introduced, ordered from
+// least to most visible. Export requires at least exported, and import
+// requires at least imported.
+//
+// This is tracked per type-index, and not on ComponentType for the following
+// situation:
+//
+//  (type $R (resource (rep i32)))   ;; index 0: defined here
+//  (export $R' "r" (type $R))       ;; index 1: introduced by an export
+//  (type (own $R))                  ;; index 2
+//  (type (own $R'))                 ;; index 3
+//
+// The spec treats $R and $R' as structurally equivalent and so we canonicalize
+// the types. However for visiblity, it treats $R as local and $R' as exported.
+enum class ComponentVisibility : uint8_t { Local, Exported, Imported };
+
+using ComponentVisibilityVector =
+    mozilla::Vector<ComponentVisibility, 0, SystemAllocPolicy>;
+
 // Every kind of type that can be defined in the component model. Not all types
 // are valid in all contexts.
 enum class ComponentTypeKind : uint8_t {
@@ -640,16 +662,19 @@ class ComponentLiftedFuncDesc {
   FlattenedFuncType coreFlattenedFuncType_;
   // The canon opts used when lifting the core func.
   ComponentCanonOpts canonOpts_;
+  ComponentVisibility visibility_;
 
  public:
   ComponentLiftedFuncDesc(const ComponentType& funcTypeDef,
                           uint32_t coreFuncIndex,
                           FlattenedFuncType&& coreFlattenedFuncType,
-                          ComponentCanonOpts canonOpts)
+                          ComponentCanonOpts canonOpts,
+                          ComponentVisibility visibility)
       : funcTypeDef_(funcTypeDef),
         coreFuncIndex_(coreFuncIndex),
         coreFlattenedFuncType_(std::move(coreFlattenedFuncType)),
-        canonOpts_(canonOpts) {}
+        canonOpts_(canonOpts),
+        visibility_(visibility) {}
 
   const ComponentType& funcTypeDef() const { return funcTypeDef_; }
   uint32_t coreFuncIndex() const { return coreFuncIndex_; }
@@ -657,6 +682,7 @@ class ComponentLiftedFuncDesc {
     return coreFlattenedFuncType_;
   }
   const ComponentCanonOpts& canonOpts() const { return canonOpts_; }
+  ComponentVisibility visibility() const { return visibility_; }
 };
 
 // A component function lowered with (canon lower).
@@ -1012,6 +1038,8 @@ class Component : public JS::WasmComponent {
   CoreModuleTypeVector definedCoreModuleTypes_;
   CoreInstanceVector definedCoreInstances_;
   TypeVector definedTypes_;
+  // Parallel to definedTypes_.
+  ComponentVisibilityVector definedTypeVisibilities_;
   FuncVector definedFuncs_;
   CoreFuncVector definedCoreFuncs_;
   ImportVector imports_;
@@ -1112,9 +1140,12 @@ class Component : public JS::WasmComponent {
 
   const ItemVector& types() const { return types_; }
   ComponentType getType(uint32_t typeIndex) const;
-  [[nodiscard]] bool addType(ComponentType&& type) {
+  ComponentVisibility getTypeVisibility(uint32_t typeIndex) const;
+  [[nodiscard]] bool addType(ComponentType&& type,
+                             ComponentVisibility visibility) {
     MOZ_RELEASE_ASSERT(type.isValid());
-    return addDefinedItem(ComponentSort::Type, std::move(type), definedTypes_,
+    return definedTypeVisibilities_.append(visibility) &&
+           addDefinedItem(ComponentSort::Type, std::move(type), definedTypes_,
                           types_);
   }
 
@@ -1195,6 +1226,7 @@ class Component : public JS::WasmComponent {
   // Gets the type of a component func (not a core func). It is always safe to
   // call `.asFunc()` on the result.
   ComponentType getTypeForFunc(uint32_t funcIndex) const;
+  ComponentVisibility getFuncVisibility(uint32_t funcIndex) const;
 
   // Gets the (canon lift) definition of a component func, or null if the func
   // is imported or aliased rather than lifted in this component.

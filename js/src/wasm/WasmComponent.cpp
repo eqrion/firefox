@@ -1546,6 +1546,38 @@ ComponentType Component::getType(uint32_t typeIndex) const {
   }
 }
 
+ComponentVisibility Component::getTypeVisibility(uint32_t typeIndex) const {
+  ComponentItem item = types_[typeIndex];
+  switch (item.kind()) {
+    case ComponentItem::ItemKind::Defined:
+      return definedTypeVisibilities_[item.itemIndex()];
+    case ComponentItem::ItemKind::Export:
+      return ComponentVisibility::Exported;
+    case ComponentItem::ItemKind::Import:
+    case ComponentItem::ItemKind::Alias:
+      // Only imported instances can be aliased from right now.
+      return ComponentVisibility::Imported;
+    default:
+      MOZ_CRASH();
+  }
+}
+
+ComponentVisibility Component::getFuncVisibility(uint32_t funcIndex) const {
+  ComponentItem item = funcs_[funcIndex];
+  switch (item.kind()) {
+    case ComponentItem::ItemKind::Defined:
+      return definedFuncs_[item.itemIndex()].visibility();
+    case ComponentItem::ItemKind::Export:
+      return ComponentVisibility::Exported;
+    case ComponentItem::ItemKind::Import:
+    case ComponentItem::ItemKind::Alias:
+      // Only imported instances can be aliased from right now.
+      return ComponentVisibility::Imported;
+    default:
+      MOZ_CRASH();
+  }
+}
+
 const ComponentLiftedFuncDesc* Component::getLiftedFunc(
     uint32_t funcIndex) const {
   // Iteratively look through 'export' to find the original function

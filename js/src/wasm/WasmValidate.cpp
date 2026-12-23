@@ -5390,6 +5390,8 @@ MOZ_STACK_CLASS class ComponentTypeScope {
   // defined within an outer scope that we can refer to with outer aliases.
   const ComponentTypeScope* outer_;
   ComponentTypeVector localTypes_;
+  // Parallel to localTypes_.
+  mozilla::Vector<ComponentVisibility, 0, SystemAllocPolicy> localVisibilities_;
 
   // In either case, the current depth. All accesses up to outer(depth_) are
   // guaranteed to succeed.
@@ -5441,11 +5443,19 @@ MOZ_STACK_CLASS class ComponentTypeScope {
     }
     return localTypes_[index];
   }
-  [[nodiscard]] bool addType(ComponentType&& type) {
+  ComponentVisibility getVisibility(uint32_t index) const {
     if (component_) {
-      return component_->addType(std::move(type));
+      return component_->getTypeVisibility(index);
     }
-    return localTypes_.append(std::move(type));
+    return localVisibilities_[index];
+  }
+  [[nodiscard]] bool addType(ComponentType&& type,
+                             ComponentVisibility visibility) {
+    if (component_) {
+      return component_->addType(std::move(type), visibility);
+    }
+    return localTypes_.append(std::move(type)) &&
+           localVisibilities_.append(visibility);
   }
 };
 
@@ -5455,7 +5465,8 @@ MOZ_STACK_CLASS class ComponentTypeScope {
 // because primitives don't need to be canonicalized and types already in the
 // type section will have been canonicalized on their way in.
 static bool DecodeComponentValType(Decoder& d, ComponentTypeScope& scope,
-                                   ComponentType* t) {
+                                   ComponentType* t,
+                                   ComponentVisibility* minVisibility) {
   // Types in the binary are organized so that negative numbers are
   // primitives, while positive numbers are type indices.
 
@@ -5487,6 +5498,7 @@ static bool DecodeComponentValType(Decoder& d, ComponentTypeScope& scope,
   if (!ComponentTypeKindIsValueType(referencedType.kind())) {
     return d.failf("type %d is not a value type", typeIndex);
   }
+  *minVisibility = std::min(*minVisibility, scope.getVisibility(typeIndex));
   *t = referencedType;
   return true;
 }
@@ -5527,7 +5539,8 @@ enum class ComponentTypeKindRaw : uint8_t {
 };
 
 [[nodiscard]] static bool DecodeComponentInstanceType(
-    Decoder& d, const ComponentTypeScope& outer, ComponentType* t);
+    Decoder& d, const ComponentTypeScope& outer, ComponentType* t,
+    ComponentVisibility* visibility);
 
 [[nodiscard]] static bool DecodeComponentType(Decoder& d,
                                               ComponentTypeScope& scope) {
@@ -5541,6 +5554,7 @@ enum class ComponentTypeKindRaw : uint8_t {
   }
 
   ComponentType t;
+  ComponentVisibility visibility = ComponentVisibility::Imported;
   switch (kind) {
     case uint8_t(ComponentTypeKindRaw::Bool):
     case uint8_t(ComponentTypeKindRaw::S8):
@@ -5586,7 +5600,7 @@ enum class ComponentTypeKindRaw : uint8_t {
           return false;
         }
         ComponentType type;
-        if (!DecodeComponentValType(d, scope, &type)) {
+        if (!DecodeComponentValType(d, scope, &type, &visibility)) {
           return false;
         }
 
@@ -5649,7 +5663,7 @@ enum class ComponentTypeKindRaw : uint8_t {
         }
         if (hasType) {
           ComponentType t;
-          if (!DecodeComponentValType(d, scope, &t)) {
+          if (!DecodeComponentValType(d, scope, &t, &visibility)) {
             return false;
           }
           type = mozilla::Some(t);
@@ -5670,7 +5684,7 @@ enum class ComponentTypeKindRaw : uint8_t {
 
     case uint8_t(ComponentTypeKindRaw::List): {
       ComponentType type;
-      if (!DecodeComponentValType(d, scope, &type)) {
+      if (!DecodeComponentValType(d, scope, &type, &visibility)) {
         return false;
       }
       if (!ComponentType::list(std::move(type), &t)) {
@@ -5697,7 +5711,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       }
       for (uint32_t i = 0; i < numTypes; i++) {
         ComponentType type;
-        if (!DecodeComponentValType(d, scope, &type)) {
+        if (!DecodeComponentValType(d, scope, &type, &visibility)) {
           return false;
         }
         types.infallibleAppend(type);
@@ -5788,7 +5802,7 @@ enum class ComponentTypeKindRaw : uint8_t {
 
     case uint8_t(ComponentTypeKindRaw::Option): {
       ComponentType type;
-      if (!DecodeComponentValType(d, scope, &type)) {
+      if (!DecodeComponentValType(d, scope, &type, &visibility)) {
         return false;
       }
       if (!ComponentType::option(std::move(type), &t)) {
@@ -5806,7 +5820,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       }
       if (hasType) {
         ComponentType theType;
-        if (!DecodeComponentValType(d, scope, &theType)) {
+        if (!DecodeComponentValType(d, scope, &theType, &visibility)) {
           return false;
         }
         type = mozilla::Some(theType);
@@ -5818,7 +5832,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       }
       if (hasErrorType) {
         ComponentType theErrorType;
-        if (!DecodeComponentValType(d, scope, &theErrorType)) {
+        if (!DecodeComponentValType(d, scope, &theErrorType, &visibility)) {
           return false;
         }
         errorType = mozilla::Some(theErrorType);
@@ -5845,6 +5859,7 @@ enum class ComponentTypeKindRaw : uint8_t {
           rt.kind() != ComponentTypeKind::SubResource) {
         return d.failf("type %d is not a resource type", typeIndex);
       }
+      visibility = scope.getVisibility(typeIndex);
 
       if (kind == uint8_t(ComponentTypeKindRaw::Own)) {
         if (!ComponentType::own(std::move(rt), &t)) {
@@ -5879,7 +5894,7 @@ enum class ComponentTypeKindRaw : uint8_t {
           return false;
         }
         ComponentType type;
-        if (!DecodeComponentValType(d, scope, &type)) {
+        if (!DecodeComponentValType(d, scope, &type, &visibility)) {
           return false;
         }
 
@@ -5910,7 +5925,7 @@ enum class ComponentTypeKindRaw : uint8_t {
         }
       } else {
         ComponentType resultType;
-        if (!DecodeComponentValType(d, scope, &resultType)) {
+        if (!DecodeComponentValType(d, scope, &resultType, &visibility)) {
           return false;
         }
         ft.resultType = mozilla::Some(resultType);
@@ -5924,7 +5939,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       return d.fail("async functions are not supported");
 
     case uint8_t(ComponentTypeKindRaw::Instance): {
-      if (!DecodeComponentInstanceType(d, scope, &t)) {
+      if (!DecodeComponentInstanceType(d, scope, &t, &visibility)) {
         return false;
       }
     } break;
@@ -5972,6 +5987,7 @@ enum class ComponentTypeKindRaw : uint8_t {
       if (!ComponentType::resource(ComponentResourceType(dtorIndex), &t)) {
         return false;
       }
+      visibility = ComponentVisibility::Local;
     } break;
 
     default:
@@ -5982,7 +5998,7 @@ enum class ComponentTypeKindRaw : uint8_t {
   if (!CanonicalizeComponentType(t, &canonical)) {
     return false;
   }
-  if (!scope.addType(std::move(canonical))) {
+  if (!scope.addType(std::move(canonical), visibility)) {
     return false;
   }
 
@@ -6088,10 +6104,9 @@ enum class ComponentTypeBoundKindRaw : uint8_t {
   SubResource = 0x01,
 };
 
-[[nodiscard]] static bool DecodeComponentExternDesc(Decoder& d,
-                                                    ComponentTypeScope& scope,
-                                                    ComponentExternDesc* desc,
-                                                    bool* isNewSubResource) {
+[[nodiscard]] static bool DecodeComponentExternDesc(
+    Decoder& d, ComponentTypeScope& scope, ComponentExternDesc* desc,
+    ComponentVisibility* visibility, bool* isNewSubResource) {
   *isNewSubResource = false;
 
   ComponentSort kind;
@@ -6115,6 +6130,7 @@ enum class ComponentTypeBoundKindRaw : uint8_t {
       }
 
       *desc = ComponentExternDesc::func(std::move(funcType));
+      *visibility = scope.getVisibility(funcTypeIndex);
     } break;
     case ComponentSort::Type: {
       uint8_t kind;
@@ -6134,6 +6150,7 @@ enum class ComponentTypeBoundKindRaw : uint8_t {
           }
 
           *desc = ComponentExternDesc::type(scope.getType(typeIndex));
+          *visibility = scope.getVisibility(typeIndex);
         } break;
         case uint8_t(ComponentTypeBoundKindRaw::SubResource): {
           // We do not need to canonicalize this new type, as all resource types
@@ -6143,6 +6160,7 @@ enum class ComponentTypeBoundKindRaw : uint8_t {
             return false;
           }
           *desc = ComponentExternDesc::type(std::move(subResourceType));
+          *visibility = ComponentVisibility::Imported;
           *isNewSubResource = true;
         } break;
         default:
@@ -6180,6 +6198,7 @@ enum class ComponentTypeBoundKindRaw : uint8_t {
       //
       // `R` should be fresh in each imported instance.
       *desc = ComponentExternDesc::instance(std::move(instanceType));
+      *visibility = scope.getVisibility(typeIndex);
     } break;
     case ComponentSort::CoreModule: {
       // TODO(wasm-cm): Add support for these
@@ -6416,12 +6435,14 @@ enum class AliasKindRaw : uint8_t {
     return d.failf("too many types (max %d)", MaxComponentTypes);
   }
 
-  return scope.addType(target->getType(typeIndex));
+  return scope.addType(target->getType(typeIndex),
+                       target->getVisibility(typeIndex));
 }
 
 [[nodiscard]] static bool DecodeComponentInstanceTypeExport(
     Decoder& d, StronglyUniqueNameSet& exportNameDedup,
-    ComponentInstanceType& instanceType, ComponentTypeScope& instanceScope) {
+    ComponentInstanceType& instanceType, ComponentTypeScope& instanceScope,
+    ComponentVisibility* instanceVisibility) {
   if (instanceType.exports().length() >= MaxComponentExports) {
     return d.failf("too many exports (max %d)", MaxComponentExports);
   }
@@ -6431,10 +6452,13 @@ enum class AliasKindRaw : uint8_t {
     return false;
   }
   ComponentExternDesc desc;
+  ComponentVisibility visibility;
   bool unused;
-  if (!DecodeComponentExternDesc(d, instanceScope, &desc, &unused)) {
+  if (!DecodeComponentExternDesc(d, instanceScope, &desc, &visibility,
+                                 &unused)) {
     return false;
   }
+  *instanceVisibility = std::min(*instanceVisibility, visibility);
 
   bool duplicate;
   if (!exportNameDedup.add(name.name.utf8Bytes(), &duplicate)) {
@@ -6462,7 +6486,7 @@ enum class AliasKindRaw : uint8_t {
     if (instanceScope.numTypes() >= MaxComponentTypes) {
       return d.failf("too many types (max %d)", MaxComponentTypes);
     }
-    if (!instanceScope.addType(desc.asType())) {
+    if (!instanceScope.addType(desc.asType(), visibility)) {
       return false;
     }
   }
@@ -6473,7 +6497,8 @@ enum class AliasKindRaw : uint8_t {
 // Decodes the declarations of an instance type (`instancetype`) declared in
 // the scope `outer`.
 [[nodiscard]] static bool DecodeComponentInstanceType(
-    Decoder& d, const ComponentTypeScope& outer, ComponentType* t) {
+    Decoder& d, const ComponentTypeScope& outer, ComponentType* t,
+    ComponentVisibility* visibility) {
   uint32_t numDecls;
   if (!d.readVarU32(&numDecls)) {
     return d.fail("expected number of instance type declarations");
@@ -6507,7 +6532,7 @@ enum class AliasKindRaw : uint8_t {
       } break;
       case uint8_t(ComponentInstanceDeclKindRaw::Export): {
         if (!DecodeComponentInstanceTypeExport(d, exportNameDedup, instanceType,
-                                               scope)) {
+                                               scope, visibility)) {
           return false;
         }
       } break;
@@ -7149,8 +7174,9 @@ enum class CanonDefKindRaw : uint8_t {
         }
       }
 
-      if (!c->addFunc(ComponentLiftedFuncDesc(t, coreFuncIndex,
-                                              flattened.extract(), opts))) {
+      if (!c->addFunc(
+              ComponentLiftedFuncDesc(t, coreFuncIndex, flattened.extract(),
+                                      opts, c->getTypeVisibility(typeIndex)))) {
         return false;
       }
     } break;
@@ -7297,16 +7323,16 @@ static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
 
   ComponentTypeScope scope(c.get());
   ComponentExternDesc externDesc;
+  ComponentVisibility visibility;
   bool unused;
-  if (!DecodeComponentExternDesc(d, scope, &externDesc, &unused) ||
+  if (!DecodeComponentExternDesc(d, scope, &externDesc, &visibility, &unused) ||
       !CheckCanAddItem(d, *c, externDesc.sort())) {
     return false;
   }
-  if (externDesc.sort() == ComponentSort::Type) {
-    ComponentType t = externDesc.asType();
-    if (t.kind() == ComponentTypeKind::Resource) {
-      return d.fail("cannot import a type equal to a defined resource type");
-    }
+
+  if (visibility != ComponentVisibility::Imported) {
+    return d.fail(
+        "an import can only refer to resource types introduced by imports");
   }
 
   bool duplicate;
@@ -7357,12 +7383,15 @@ static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
   }
 
   ComponentExternDesc externDesc;
+  ComponentVisibility visibility = ComponentVisibility::Imported;
   switch (exported.sort) {
     case ComponentSort::Func: {
       externDesc = ComponentExternDesc::func(c->getTypeForFunc(exported.index));
+      visibility = c->getFuncVisibility(exported.index);
     } break;
     case ComponentSort::Type: {
       externDesc = ComponentExternDesc::type(c->getType(exported.index));
+      visibility = c->getTypeVisibility(exported.index);
     } break;
     case ComponentSort::Component: {
       // TODO(wasm-cm): Support all export sorts
@@ -7390,7 +7419,7 @@ static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
     ComponentTypeScope scope(c.get());
     ComponentExternDesc explicitExternDesc;
     bool isNewSubResource;
-    if (!DecodeComponentExternDesc(d, scope, &explicitExternDesc,
+    if (!DecodeComponentExternDesc(d, scope, &explicitExternDesc, &visibility,
                                    &isNewSubResource)) {
       return false;
     }
@@ -7403,12 +7432,16 @@ static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
     externDesc = explicitExternDesc;
   }
 
-  // TODO(wasm-cm): Validate that all resource types used (transitively!) in the
-  // exported thing's type came from a preceding import or were previously
-  // exported. (From talking with Luke, it sounds like actually some (but not
-  // all) value types are considered "tricky" enough to fall under this
-  // restriction as well, including e.g. records but excluding e.g. s32. What is
-  // this list? Who knows.)
+  // Require that (non-resource) type exports only refer to exported resource
+  // types.
+  // TODO(wasm-cm): Require the same of record, variant, enum, and flags types.
+  bool isResourceType = externDesc.sort() == ComponentSort::Type &&
+                        externDesc.asType().isAnyResource();
+  if (!isResourceType && visibility == ComponentVisibility::Local) {
+    return d.fail(
+        "an export can only refer to resource types introduced by preceding "
+        "imports or exports");
+  }
 
   bool duplicate;
   if (!nameDedup.add(exportName.name.utf8Bytes(), &duplicate)) {

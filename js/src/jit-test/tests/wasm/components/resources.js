@@ -186,4 +186,102 @@ wasmValidateText(`(component
 wasmFailValidateText(`(component
   (type $T1 (resource (rep i32)))
   (import "T1E" (type $T1E (eq $T1)))
-)`, /cannot import a type equal to a defined resource type/);
+)`, /an import can only refer to resource types introduced by imports/);
+
+// Imports cannot refer to resource types defined in the component.
+for (const type of [
+  `(func (param "x" (own $r)))`,
+  `(func (result (list (borrow $r))))`,
+  `(instance (export "f" (func (param "x" (own $r)))))`,
+]) {
+  wasmFailValidateText(`(component
+    (type $r (resource (rep i32)))
+    (import "i" ${type})
+  )`, /an import can only refer to resource types introduced by imports/);
+}
+
+// Imports cannot refer to resource types introduced by exports, even if the
+// resource type was imported.
+for (const resource of [
+  `(type $r (resource (rep i32)))`,
+  `(import "r" (type $r (sub resource)))`,
+]) {
+  for (const ascription of [``, `(type (sub resource))`]) {
+    for (const type of [
+      `(type (eq $r'))`,
+      `(func (param "x" (own $r')))`,
+      `(instance (export "r" (type (eq $r'))))`,
+      `(instance (export "f" (func (result (own $r')))))`,
+    ]) {
+      wasmFailValidateText(`(component
+        ${resource}
+        (export $r' "r2" (type $r) ${ascription})
+        (import "i" ${type})
+      )`, /an import can only refer to resource types introduced by imports/);
+    }
+  }
+}
+
+// A component that exports a lifted function of type `$f`, where `$r` is a
+// defined resource type and `$r'` is its export.
+function exportFunc(types, ascription = ``) {
+  return `(component
+    (type $r (resource (rep i32)))
+    (export $r' "r" (type $r))
+    ${types}
+    (core module $m (func (export "f") (result i32) unreachable))
+    (core instance $i (instantiate $m))
+    (func $f (type $f) (canon lift (core func $i "f")))
+    (export "f" (func $f) ${ascription})
+  )`;
+}
+
+const unexportable =
+  /an export can only refer to resource types introduced by preceding imports or exports/;
+
+// Exports can only refer to a defined resource type through an export of it.
+for (const result of [`(own $r)`, `$t`]) {
+  const types = `
+    (type $t (tuple (own $r)))
+    (type $f (func (result ${result})))
+  `;
+  wasmFailValidateText(exportFunc(types), unexportable);
+  wasmValidateText(exportFunc(types.replaceAll("$r", "$r'")));
+}
+for (const type of [
+  `(own $r)`,
+  `(list (borrow $r))`,
+  `(option (own $r))`,
+  `(result u32 (error (own $r)))`,
+  `(record (field "x" (own $r)))`,
+  `(variant (case "x" (own $r)))`,
+]) {
+  const component = (type) => `(component
+    (type $r (resource (rep i32)))
+    (export $r' "r" (type $r))
+    (type $t ${type})
+    (export "t" (type $t))
+  )`;
+  wasmFailValidateText(component(type), unexportable);
+  wasmValidateText(component(type.replace("$r", "$r'")));
+}
+
+// An ascribed type decides what an exported function refers to.
+const funcTypes = `
+  (type $local (func (result (own $r))))
+  (type $exported (func (result (own $r'))))
+`;
+wasmValidateText(exportFunc(
+  `${funcTypes} (type $f (func (result (own $r))))`,
+  `(func (type $exported))`));
+wasmFailValidateText(exportFunc(
+  `${funcTypes} (type $f (func (result (own $r'))))`,
+  `(func (type $local))`), unexportable);
+
+// Exports can refer to imported resource types.
+wasmValidateText(`(component
+  (import "i" (instance $i (export "r" (type (sub resource)))))
+  (alias export $i "r" (type $r))
+  (type $own (own $r))
+  (export "t" (type $own))
+)`);
