@@ -1,0 +1,30 @@
+;; Assembled with the JS shell:
+;;   os.file.writeTypedArrayToFile("component-exports.wasm",
+;;     wasmTextToBinary(os.file.readFile("component-exports.wat")))
+(component
+  (type $Counter (resource (rep i32)))
+  (core func $Counter.new (canon resource.new $Counter))
+  (core module $M
+    (import "" "Counter.new" (func $Counter.new (param i32) (result i32)))
+    (func (export "add") (param i32 i32) (result i32)
+      (i32.add (local.get 0) (local.get 1)))
+    (func (export "answer") (result i32) (i32.const 42))
+    (func (export "new") (param i32) (result i32)
+      (call $Counter.new (local.get 0)))
+    (func (export "value") (param i32) (result i32) (local.get 0)))
+  (core instance $m (instantiate $M (with "" (instance
+    (export "Counter.new" (func $Counter.new))))))
+  (func (export "add") (param "a" s32) (param "b" s32) (result s32)
+    (canon lift (core func $m "add")))
+  (func $answer (result u32) (canon lift (core func $m "answer")))
+  (export "get-answer" (func $answer))
+  (export "renamed" (external-id "Renamed Export") (func $answer))
+  (export $Counter' "counter" (type $Counter))
+  (func (export "[constructor]counter") (param "value" s32)
+    (result (own $Counter'))
+    (canon lift (core func $m "new")))
+  (func (export "[method]counter.value") (param "self" (borrow $Counter'))
+    (result s32)
+    (canon lift (core func $m "value")))
+  (type $rec (record (field "a" u32)))
+  (export "rec" (type $rec)))
