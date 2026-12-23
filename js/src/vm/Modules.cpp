@@ -470,7 +470,7 @@ JS_PUBLIC_API JSObject* JS::CreateWasmModuleRecord(
     return nullptr;
   }
 
-  if (!ModuleObject::createWasmEnvironment(cx, moduleObject, exportNames)) {
+  if (!ModuleObject::createWasmEnvironment(cx, moduleObject, &exportNames)) {
     return nullptr;
   }
 
@@ -932,8 +932,12 @@ static bool WasmModuleRecordGetExportedNames(
     MutableHandle<ExportNameVector> exportedNames) {
   MOZ_ASSERT(exportedNames.empty());
 
-  Rooted<JSObject*> moduleSource(cx, module->moduleSource());
-  return GetModuleSourceExportNameAtoms(cx, moduleSource, exportedNames);
+  if (!exportedNames.appendAll(module->wasmExportNames())) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  return true;
 }
 #endif
 
@@ -1443,12 +1447,7 @@ static bool WasmModuleRecordResolveExport(JSContext* cx,
                                           Handle<JSAtom*> exportName,
                                           MutableHandle<Value> result,
                                           ModuleErrorInfo* errorInfoOut) {
-  Rooted<ExportNameVector> exportNames(cx);
-  if (!WasmModuleRecordGetExportedNames(cx, module, &exportNames)) {
-    return false;
-  }
-
-  if (!ContainsElement(exportNames.get(), exportName)) {
+  if (!ContainsElement(module->wasmExportNames(), exportName)) {
     result.setNull();
     if (errorInfoOut) {
       errorInfoOut->setImportedModule(module);
