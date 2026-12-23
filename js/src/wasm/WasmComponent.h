@@ -1688,11 +1688,17 @@ class ComponentInstance {
   JSObject* hostResourceCtor(RuntimeResourceTypeIndex rt) const {
     return hostResourceCtors_[rt.index];
   }
+  // Check if a JS value is a host resource type.
+  [[nodiscard]] bool isHostResource(JSContext* cx, RuntimeResourceTypeIndex rt,
+                                    HandleValue value, bool* result) const;
 
   const ComponentGuestResourceClass& guestResourceClass(
       RuntimeResourceTypeIndex rt) const {
     return guestResourceClasses_[rt.index];
   }
+  // Check if a JS value is a guest resource type.
+  [[nodiscard]] bool isGuestResource(RuntimeResourceTypeIndex rt,
+                                     HandleValue value) const;
 
   // Creates a guest resource object owning `rep`, that is dropped once it is
   // unreachable.

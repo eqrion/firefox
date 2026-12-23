@@ -941,6 +941,35 @@ int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
   return result;
 }
 
+// Adds a handle for a JS value that is a host resource type. Returns its
+// index, or -1 on failure.
+static int32_t AddHostResourceHandle(JSContext* cx, ComponentInstance& instance,
+                                     RuntimeResourceTypeIndex rt,
+                                     HandleValue value, bool borrow) {
+  ComponentResourceHandle handle;
+  handle.rt.emplace(rt);
+  handle.own = !borrow;
+  handle.hostValue = value;
+  if (borrow) {
+    // Increment the number of borrows this call received.
+    instance.currentCallScope().numBorrows++;
+    // Track the call scope this handle belongs to. When dropped, it will
+    // decrease numBorrows.
+    MOZ_ASSERT(instance.callScopeDepth() > 0);
+    handle.borrowScope = instance.callScopeDepth() - 1;
+  }
+
+  // Add the handle to the table, return if that fails.
+  uint32_t index = AddResourceHandle(cx, instance, std::move(handle));
+  if (!index) {
+    return -1;
+  }
+
+  // TODO(wasm-cm): re-evaluate whether lift call entered guest is worthwhile.
+  instance.setLiftCallEnteredGuest(true);
+  return int32_t(index);
+}
+
 int32_t wasm::ComponentJSValueToHostResource(Instance* instance, void* selfRef,
                                              void* valueRef, int32_t rtIndex,
                                              int32_t borrow) {
@@ -951,42 +980,17 @@ int32_t wasm::ComponentJSValueToHostResource(Instance* instance, void* selfRef,
   ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
   RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
 
-  // Perform the "brand check" for this imported resource type. Currently just
-  // an 'instanceof' check.
-  RootedObject ctor(cx, componentInstance.hostResourceCtor(rt));
-  bool isInstance;
-  if (!InstanceofOperator(cx, ctor, value, &isInstance)) {
+  // Check that this is an instance of the host resource type.
+  bool isResource;
+  if (!componentInstance.isHostResource(cx, rt, value, &isResource)) {
     return -1;
   }
-  if (!isInstance) {
+  if (!isResource) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                               JSMSG_WASM_COMPONENT_BAD_RESOURCE);
     return -1;
   }
-
-  // Build the handle for this JS value.
-  ComponentResourceHandle handle;
-  handle.rt.emplace(rt);
-  handle.own = !borrow;
-  handle.hostValue = value;
-  if (borrow) {
-    // Increment the number of borrows this call received.
-    componentInstance.currentCallScope().numBorrows++;
-    // Track the call scope this handle belongs to. When dropped, it will
-    // decrease numBorrows.
-    MOZ_ASSERT(componentInstance.callScopeDepth() > 0);
-    handle.borrowScope = componentInstance.callScopeDepth() - 1;
-  }
-
-  // Add the handle to the table, return if that fails.
-  uint32_t index = AddResourceHandle(cx, componentInstance, std::move(handle));
-  if (!index) {
-    return -1;
-  }
-
-  // TODO(wasm-cm): re-evaluate whether lift call entered guest is worthwhile.
-  componentInstance.setLiftCallEnteredGuest(true);
-  return int32_t(index);
+  return AddHostResourceHandle(cx, componentInstance, rt, value, borrow);
 }
 
 int32_t wasm::ComponentJSValueToGuestResource(Instance* instance, void* selfRef,
@@ -1000,16 +1004,13 @@ int32_t wasm::ComponentJSValueToGuestResource(Instance* instance, void* selfRef,
   RuntimeResourceTypeIndex rt{uint32_t(rtIndex)};
 
   // Check that this is an instance of the guest resource class.
-  Rooted<WasmComponentResourceObject*> resource(cx);
-  if (value.isObject() && value.toObject().is<WasmComponentResourceObject>()) {
-    resource = &value.toObject().as<WasmComponentResourceObject>();
-  }
-  if (!resource || &resource->resourceClass() !=
-                       componentInstance.guestResourceClass(rt).classObj) {
+  if (!componentInstance.isGuestResource(rt, value)) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                               JSMSG_WASM_COMPONENT_BAD_RESOURCE);
     return instance->failBuiltin<int32_t>();
   }
+  Rooted<WasmComponentResourceObject*> resource(
+      cx, &value.toObject().as<WasmComponentResourceObject>());
 
   // Check if the object has been detached.
   if (!resource->hasRep()) {

@@ -24,6 +24,7 @@
 #  include "util/Text.h"
 #  include "vm/BoundFunctionObject.h"
 #  include "vm/GlobalObject.h"
+#  include "vm/Interpreter.h"
 #  include "vm/JSFunction.h"
 #  include "vm/MutexIDs.h"
 #  include "vm/ObjectOperations.h"
@@ -2449,6 +2450,21 @@ bool ComponentInstance::dropGuestResource(JSContext* cx,
     return false;
   }
   return true;
+}
+
+bool ComponentInstance::isHostResource(JSContext* cx,
+                                       RuntimeResourceTypeIndex rt,
+                                       HandleValue value, bool* result) const {
+  RootedObject ctor(cx, hostResourceCtor(rt));
+  return InstanceofOperator(cx, ctor, value, result);
+}
+
+bool ComponentInstance::isGuestResource(RuntimeResourceTypeIndex rt,
+                                        HandleValue value) const {
+  return value.isObject() &&
+         value.toObject().is<WasmComponentResourceObject>() &&
+         &value.toObject().as<WasmComponentResourceObject>().resourceClass() ==
+             guestResourceClass(rt).classObj;
 }
 
 bool ComponentInstance::readImports(JSContext* cx,
