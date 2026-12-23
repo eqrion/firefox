@@ -864,6 +864,13 @@ bool wasm::GetModuleSourceExportNames(
     MutableHandle<JS::StackGCVector<JSString*>> exportNames) {
   MOZ_ASSERT(exportNames.empty());
 
+#ifdef ENABLE_WASM_COMPONENTS
+  if (moduleSource->is<WasmComponentObject>()) {
+    return GetComponentExportNamesForESM(
+        cx, moduleSource->as<WasmComponentObject>().component(), exportNames);
+  }
+#endif
+
   const ModuleMetadata& moduleMeta =
       moduleSource->as<WasmModuleObject>().module().moduleMeta();
 
@@ -890,6 +897,13 @@ bool wasm::GetModuleSourceImports(
     JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports) {
   MOZ_ASSERT(imports.empty());
+
+#ifdef ENABLE_WASM_COMPONENTS
+  if (moduleSource->is<WasmComponentObject>()) {
+    return GetComponentImportsForESM(
+        cx, moduleSource->as<WasmComponentObject>().component(), imports);
+  }
+#endif
 
   const Module& module = moduleSource->as<WasmModuleObject>().module();
 

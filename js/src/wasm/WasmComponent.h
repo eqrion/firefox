@@ -16,7 +16,10 @@
 #  include "mozilla/Variant.h"
 #  include "mozilla/Vector.h"
 
+#  include <utility>
+
 #  include "ds/TypedIndex.h"
+#  include "js/GCVector.h"
 #  include "js/WasmComponent.h"
 #  include "wasm/WasmModule.h"
 
@@ -688,6 +691,16 @@ JSAtom* ComponentLabelToJS(JSContext* cx, mozilla::Span<const char> label,
 
 // Returns the JS-API's JSName for an import or export named `name`.
 JSAtom* ComponentJSName(JSContext* cx, const ComponentName& name, bool isType);
+
+// Gets the export names for a component used through ESM.
+[[nodiscard]] bool GetComponentExportNamesForESM(
+    JSContext* cx, const Component& component,
+    MutableHandle<JS::StackGCVector<JSString*>> exportNames);
+
+// Gets the imports for a component used through ESM.
+[[nodiscard]] bool GetComponentImportsForESM(
+    JSContext* cx, const Component& component,
+    MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports);
 
 // A class which can be used to check if a set of component model names is
 // strongly-unique. The set owns its keys.

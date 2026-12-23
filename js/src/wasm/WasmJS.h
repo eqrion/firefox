@@ -84,12 +84,16 @@ struct ImportValues;
 [[nodiscard]] bool GetImports(JSContext* cx, const Module& module,
                               HandleObject importObj, ImportValues* imports);
 
+// The export names of the module record for a WebAssembly.Module or
+// WebAssembly.Component, in the order of the bindings of its environment.
 [[nodiscard]] bool GetModuleSourceExportNames(
     JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<JSString*>> exportNames);
 
-// Each import is a (module specifier, export name) pair. Imports satisfied by a
-// builtin module are omitted, as they are not resolved against other modules.
+// The imports of the module record for a WebAssembly.Module or
+// WebAssembly.Component. Each import is a (module specifier, export name) pair.
+// Imports satisfied by a builtin are omitted, as they are not resolved against
+// other modules.
 [[nodiscard]] bool GetModuleSourceImports(
     JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports);

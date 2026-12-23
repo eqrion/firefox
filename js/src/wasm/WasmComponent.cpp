@@ -4137,6 +4137,25 @@ bool ComponentInstance::createGuestResourceClasses(
   return true;
 }
 
+// Whether an export is top level and goes on the export object or becomes an
+// ESM export binding.
+static bool IsPlainTopLevelExport(const ComponentExport& exp) {
+  using Annot = ComponentNameAnnotation;
+  ComponentNameAnnotations annots = exp.name().annotations;
+
+  // Class members go on prototypes or constructors.
+  if (annots.contains(Annot::Constructor) || annots.contains(Annot::Method) ||
+      annots.contains(Annot::Static)) {
+    return false;
+  }
+
+  // Non-resource type exports don't become anything.
+  if (exp.externDesc().sort() == ComponentSort::Type) {
+    return exp.externDesc().asType().isAnyResource();
+  }
+  return true;
+}
+
 bool ComponentInstance::createExportsObject(
     JSContext* cx, ComponentInstantiation& instantiation,
     MutableHandleObject exportsObj) {
@@ -4152,13 +4171,10 @@ bool ComponentInstance::createExportsObject(
   }
 
   for (const ComponentExport& exp : component_->exports()) {
-    ComponentNameAnnotations annots = exp.name().annotations;
-
-    // Class members are handled in createGuestResourceClasses.
-    if (annots.contains(Annot::Constructor) || annots.contains(Annot::Method) ||
-        annots.contains(Annot::Static)) {
+    if (!IsPlainTopLevelExport(exp)) {
       continue;
     }
+    ComponentNameAnnotations annots = exp.name().annotations;
 
     // TODO(wasm-cm): Support accessor exports.
     if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
@@ -4191,9 +4207,6 @@ bool ComponentInstance::createExportsObject(
       } break;
       case ComponentSort::Type: {
         ComponentType type = exp.externDesc().asType();
-        if (!type.isAnyResource()) {
-          continue;
-        }
         value.setObject(
             *guestResourceClass(component_->runtimeResourceTypeIndex(type))
                  .classObj);
@@ -4217,6 +4230,135 @@ bool ComponentInstance::createExportsObject(
   }
 
   return SetIntegrityLevel(cx, exportsObj, IntegrityLevel::Frozen);
+}
+
+bool wasm::GetComponentExportNamesForESM(
+    JSContext* cx, const Component& component,
+    MutableHandle<JS::StackGCVector<JSString*>> exportNames) {
+  using Annot = ComponentNameAnnotation;
+  MOZ_ASSERT(exportNames.empty());
+
+  Rooted<JSAtom*> name(cx);
+  for (const ComponentExport& exp : component.exports()) {
+    ComponentNameAnnotations annots = exp.name().annotations;
+
+    // Skip any exports that wouldn't go on the exports object.
+    if (!IsPlainTopLevelExport(exp)) {
+      continue;
+    }
+
+    // TODO(wasm-cm): Support accessor exports. createExportsObject will throw
+    // an error for these.
+    if (annots.contains(Annot::Get) || annots.contains(Annot::Set)) {
+      continue;
+    }
+
+    name = ComponentJSName(cx, exp.name(),
+                           exp.externDesc().sort() == ComponentSort::Type);
+    if (!name) {
+      return false;
+    }
+
+    // TODO(wasm-cm): quadratic lookup.
+    // Multiple exports can have the same name when using external-ids.
+    if (std::find(exportNames.begin(), exportNames.end(), name.get()) !=
+        exportNames.end()) {
+      continue;
+    }
+
+    if (!exportNames.append(name)) {
+      ReportOutOfMemory(cx);
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether ESM-integration has a binding for an import. These are the ones that
+// 'readImport' would get from the imports object. Builtins, members of an
+// imported resource type and types that aren't resources don't have one.
+static bool IsESMImport(const Component& component, const ComponentName& name,
+                        const ComponentExternDesc& desc, bool resolveBuiltins) {
+  using Annot = ComponentNameAnnotation;
+  if (resolveBuiltins && (JSGlobalBuiltinPath(component, name).isSome() ||
+                          IsJSCallbacksBuiltin(component, name, desc) ||
+                          IsJSCastBuiltin(component, name, desc))) {
+    return false;
+  }
+
+  if (desc.sort() == ComponentSort::Type) {
+    return desc.asType().kind() == ComponentTypeKind::SubResource;
+  }
+
+  ComponentNameAnnotations annots = name.annotations;
+  return !annots.contains(Annot::Constructor) &&
+         !annots.contains(Annot::Method) && !annots.contains(Annot::Static) &&
+         !annots.contains(Annot::Get) && !annots.contains(Annot::Set);
+}
+
+// Calls `onImport` for each import of `component` that ESM must provide.
+//
+// `bindingNames` are the names for the module record to import.
+// `specifier`: one for each export of an imported instance, and otherwise just
+// 'default'.
+template <typename F>
+static bool ForEachESMImport(JSContext* cx, const Component& component,
+                             F&& onImport) {
+  Rooted<JSAtom*> specifier(cx);
+  JS::RootedVector<JSAtom*> bindingNames(cx);
+  for (const ComponentImport& imp : component.imports()) {
+    const ComponentExternDesc& desc = imp.externDesc();
+    if (!IsESMImport(component, imp.name(), desc, /*resolveBuiltins=*/true)) {
+      continue;
+    }
+    specifier =
+        ComponentJSName(cx, imp.name(), desc.sort() == ComponentSort::Type);
+    if (!specifier) {
+      return false;
+    }
+
+    bindingNames.clear();
+    bool isInstance = desc.sort() == ComponentSort::Instance;
+    if (isInstance) {
+      for (const ComponentInstanceTypeExport& exp :
+           desc.asInstance().asInstance().exports()) {
+        if (!IsESMImport(component, exp.name, exp.desc,
+                         /*resolveBuiltins=*/false)) {
+          continue;
+        }
+        JSAtom* name = ComponentJSName(cx, exp.name,
+                                       exp.desc.sort() == ComponentSort::Type);
+        if (!name || !bindingNames.append(name)) {
+          return false;
+        }
+      }
+    } else if (!bindingNames.append(cx->names().default_)) {
+      return false;
+    }
+
+    if (!onImport(specifier, isInstance, bindingNames)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool wasm::GetComponentImportsForESM(
+    JSContext* cx, const Component& component,
+    MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports) {
+  MOZ_ASSERT(imports.empty());
+
+  return ForEachESMImport(cx, component,
+                          [&](Handle<JSAtom*> specifier, bool isInstance,
+                              JS::HandleVector<JSAtom*> bindingNames) {
+                            for (JSAtom* name : bindingNames) {
+                              if (!imports.emplaceBack(specifier.get(), name)) {
+                                ReportOutOfMemory(cx);
+                                return false;
+                              }
+                            }
+                            return true;
+                          });
 }
 
 static const char* ComponentSortKeyword(ComponentSort sort) {
