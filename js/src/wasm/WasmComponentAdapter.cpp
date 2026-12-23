@@ -3343,4 +3343,109 @@ bool wasm::CreateResourceBuiltinFunction(
   return b.finish(result);
 }
 
+//////////////////////////////////////////////////////////////////////////////
+//
+// CastBuilder.
+
+namespace {
+
+// Builds the adapter for a lowered `wasm:js/cast` function.
+class MOZ_STACK_CLASS CastBuilder : public AdapterBuilder {
+ public:
+  explicit CastBuilder(JSContext* cx) : AdapterBuilder(cx) {}
+
+  void emitCast(const ComponentFuncType& funcType,
+                const ComponentJSCastFunc& cast);
+};
+
+}  // namespace
+
+// The code for an infallible cast is:
+//
+//   (func (param $handle i32) (result i32)
+//     ;; emitCheckMayLeave()
+//     (local.set $cast
+//       (call $ComponentResourceCast (global.get $self) $handle
+//                                    (i32.const from) (i32.const to)))
+//     (if (i32.eqz $cast)
+//       (call $ComponentTrap (i32.const BadCast)))
+//     $cast)
+//
+// The code for a fallible cast is:
+//
+//   (func (param $handle i32) (param $retptr i32)
+//     ;; emitCheckMayLeave()
+//     (local.set $cast
+//       (call $ComponentResourceCast (global.get $self) $handle
+//                                    (i32.const from) (i32.const to)))
+//     ;; emitCheckPointer($retptr)
+//     ;; store the discriminant (i32.eqz $cast) to $retptr
+//     (if $cast
+//       ;; store $cast to the payload of $retptr
+//     ))
+void CastBuilder::emitCast(const ComponentFuncType& funcType,
+                           const ComponentJSCastFunc& cast) {
+  Local castFromHandle(0);
+  Local castToHandle = addLocal(ValType::I32);
+
+  emitCheckMayLeave();
+
+  // Call the cast builtin.
+  selfGet();
+  localGet(castFromHandle);
+  i32Const(int32_t(cast.from.index));
+  i32Const(int32_t(cast.to.index));
+  callBuiltin(Id::ComponentResourceCast);
+  localSet(castToHandle);
+
+  // If we're infallible, then trap on a null handle, or else return it.
+  if (!cast.fallible_) {
+    localGet(castToHandle);
+    op(Op::I32Eqz);
+    block(Op::If);
+    trap(AdapterTrap::BadCast);
+    end();
+    localGet(castToHandle);
+    return;
+  }
+
+  // If we're fallible, then we have to write a `result<T>` to the result
+  // pointer parameter.
+  const ComponentType& resultType = *funcType.resultType;
+  Local retPtr(1);
+  ValueLoc loc = ValueLoc::memory(retPtr, 0);
+  emitCheckPointer(resultType, retPtr);
+
+  // Write the discriminant, which is 1 (error) if we got a null handle.
+  localGet(castToHandle);
+  op(Op::I32Eqz);
+  emitSetScalar(GetDiscriminantMemoryOps(resultType), loc);
+
+  // Write the payload, if any.
+  localGet(castToHandle);
+  block(Op::If);
+  {
+    localGet(castToHandle);
+    emitSetI32(GetPayloadLoc(resultType, loc), 0);
+  }
+  end();
+}
+
+bool wasm::CreateCastFunction(JSContext* cx,
+                              Handle<WasmComponentInstanceObject*> instanceObj,
+                              const ComponentFuncType& funcType,
+                              const ComponentLoweredFuncDesc& loweredFunc,
+                              const ComponentJSCastFunc& cast,
+                              const ComponentCanonOptValues& opts,
+                              MutableHandleFunction result) {
+  CastBuilder b(cx);
+  if (!b.init(instanceObj) || (opts.memory && !b.importMemory(opts.memory)) ||
+      !b.defineAdapterFuncWithType(
+          *loweredFunc.coreFlattenedFuncType.coreFuncTypeDef)) {
+    return false;
+  }
+  b.emitCast(funcType, cast);
+  return b.finish(result);
+}
+
 #endif  // ENABLE_WASM_COMPONENTS

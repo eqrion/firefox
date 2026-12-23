@@ -200,6 +200,12 @@ int32_t ComponentResourceRep(Instance* instance, void* selfRef,
 int64_t ComponentResourceDrop(Instance* instance, void* selfRef,
                               int32_t handleIndex, int32_t rtIndex);
 
+// Casts a handle from one imported resource type to another, and returns a new
+// own handle, or the null handle if the cast fails.
+int32_t ComponentResourceCast(Instance* instance, void* selfRef,
+                              int32_t handleIndex, int32_t fromRtIndex,
+                              int32_t toRtIndex);
+
 // ToComponentValue for an own or borrow of an imported resource type, which
 // brand checks the value, adds it to the handle table and returns its index.
 int32_t ComponentJSValueToHostResource(Instance* instance, void* selfRef,
@@ -248,6 +254,7 @@ enum class AdapterTrap : int32_t {
   ImportException,
   BadDiscriminant,
   MayNotLeave,
+  BadCast,
 };
 
 // Whether the pending exception, if any, is a trap.

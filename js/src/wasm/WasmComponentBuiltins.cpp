@@ -950,6 +950,57 @@ int32_t wasm::ComponentResourceRep(Instance* instance, void* selfRef,
   return value->rep;
 }
 
+int32_t wasm::ComponentResourceCast(Instance* instance, void* selfRef,
+                                    int32_t handleIndex, int32_t fromRtIndex,
+                                    int32_t toRtIndex) {
+  MOZ_ASSERT(SASigComponentResourceCast.failureMode ==
+             FailureMode::FailOnNegI32);
+  JSContext* cx = instance->cx();
+  ComponentInstance& componentInstance = InstanceFromSelfRef(selfRef);
+  RuntimeResourceTypeIndex from{uint32_t(fromRtIndex)};
+  RuntimeResourceTypeIndex to{uint32_t(toRtIndex)};
+
+  // Borrow the `from` handle.
+  ComponentResourceHandle* handle =
+      GetResourceHandle(cx, componentInstance, handleIndex, from);
+  if (!handle) {
+    return -1;
+  }
+  RootedValue value(cx, handle->hostValue);
+
+  // Check if `from` is a `to`.
+  bool isResource;
+  if (!componentInstance.isHostResource(cx, to, value, &isResource)) {
+    // If this is an uncatchable termination or a trap, then propagate it.
+    if (!cx->isExceptionPending() || IsPendingTrap(cx)) {
+      return -1;
+    }
+
+    // Otherwise convert the normal exception to a failure. This matches what
+    // a normal lowered function would do:
+    //  1. For infallible casts this will turn into a trap.
+    //  2. For fallible casts, this will turn into an `error`.
+    cx->clearPendingException();
+    return 0;
+  }
+
+  // If it is not, then fail.
+  if (!isResource) {
+    return 0;
+  }
+
+  // Otherwise, add an own handle for the same JS value.
+  ComponentResourceHandle cast;
+  cast.rt.emplace(to);
+  cast.own = true;
+  cast.hostValue = value;
+  uint32_t index = AddResourceHandle(cx, componentInstance, std::move(cast));
+  if (index == ComponentHandleTable::NullHandle) {
+    return -1;
+  }
+  return int32_t(index);
+}
+
 int64_t wasm::ComponentResourceDrop(Instance* instance, void* selfRef,
                                     int32_t index, int32_t rtIndex) {
   MOZ_ASSERT(SASigComponentResourceDrop.failureMode ==
@@ -1281,6 +1332,9 @@ int32_t wasm::ComponentTrap(Instance* instance, int32_t reason) {
       break;
     case AdapterTrap::MayNotLeave:
       ReportTrapError(instance->cx(), JSMSG_WASM_COMPONENT_MAY_NOT_LEAVE);
+      break;
+    case AdapterTrap::BadCast:
+      ReportTrapError(instance->cx(), JSMSG_WASM_COMPONENT_BAD_CAST);
       break;
   }
   return -1;

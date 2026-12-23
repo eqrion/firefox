@@ -517,6 +517,8 @@ MSG_DEF(JSMSG_WASM_COMPONENT_BAD_RESOURCE, 0, JSEXN_TYPEERR, "value is not a res
 MSG_DEF(JSMSG_WASM_COMPONENT_RESOURCE_DETACHED, 0, JSEXN_TYPEERR, "resource has been dropped or passed to the component")
 MSG_DEF(JSMSG_WASM_COMPONENT_RESOURCE_LENT, 0, JSEXN_TYPEERR, "resource is lent to a call")
 MSG_DEF(JSMSG_WASM_COMPONENT_NO_CONSTRUCTOR, 0, JSEXN_TYPEERR, "resource class has no constructor")
+MSG_DEF(JSMSG_WASM_COMPONENT_BAD_CAST_IMPORT, 1, JSEXN_TYPEERR, "'{0}' is not a cast from a borrow to an own of host resource types")
+MSG_DEF(JSMSG_WASM_COMPONENT_BAD_CAST, 0, JSEXN_WASMRUNTIMEERROR, "resource is not of the cast's result type")
 MSG_DEF(JSMSG_WASM_COMPONENT_MAY_NOT_LEAVE, 0, JSEXN_WASMRUNTIMEERROR, "component instance cannot be left during realloc or post-return")
 MSG_DEF(JSMSG_WASM_NO_TRANSFER,        0, JSEXN_TYPEERR,     "cannot transfer WebAssembly ArrayBuffer")
 MSG_DEF(JSMSG_WASM_TEXT_FAIL,          1, JSEXN_SYNTAXERR,   "wasm text error: {0}")

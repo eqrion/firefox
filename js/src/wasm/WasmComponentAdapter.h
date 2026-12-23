@@ -81,6 +81,15 @@ struct MOZ_STACK_CLASS ComponentCanonOptValues {
     const ComponentLoweredFuncDesc& loweredFunc, HandleObject hostCallable,
     const ComponentCanonOptValues& opts, MutableHandleFunction result);
 
+// Creates the core function for a component function lowered from a
+// `wasm:js/cast` import.
+[[nodiscard]] bool CreateCastFunction(
+    JSContext* cx, Handle<WasmComponentInstanceObject*> instanceObj,
+    const ComponentFuncType& funcType,
+    const ComponentLoweredFuncDesc& loweredFunc,
+    const ComponentJSCastFunc& cast, const ComponentCanonOptValues& opts,
+    MutableHandleFunction result);
+
 // Creates the core function for a canon resource.new, resource.rep, or
 // resource.drop of the runtime resource type `rt`. `dtor` is the destructor
 // that resource.drop calls, or null if there is none.

@@ -2205,6 +2205,14 @@ void ComponentHandleTable::remove(uint32_t index) {
   return true;
 }
 
+// The specifier that a builtin is resolved from, which is an import's
+// external-id if it has one.
+static std::string_view BuiltinSpecifier(const ComponentName& name) {
+  mozilla::Span<const char> bytes =
+      name.externalID ? name.externalID->utf8Bytes() : name.name.utf8Bytes();
+  return std::string_view(bytes.data(), bytes.size());
+}
+
 // If `name` is `wasm:js/global/*` and the builtin is enabled, then return the
 // substring for the path portion (including the initial '/', if any).
 static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
@@ -2214,10 +2222,7 @@ static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
   }
 
   static constexpr std::string_view JSGlobal = "wasm:js/global";
-  mozilla::Span<const char> bytes =
-      name.externalID ? name.externalID->utf8Bytes() : name.name.utf8Bytes();
-  std::string_view specifier(bytes.data(), bytes.size());
-
+  std::string_view specifier = BuiltinSpecifier(name);
   if (!specifier.starts_with(JSGlobal)) {
     return mozilla::Nothing();
   }
@@ -2264,6 +2269,15 @@ static mozilla::Maybe<std::string_view> JSGlobalBuiltinPath(
   return true;
 }
 
+// Whether an import is `wasm:js/cast` and the builtin is enabled.
+static bool IsJSCastBuiltin(const Component& component,
+                            const ComponentName& name,
+                            const ComponentExternDesc& desc) {
+  return component.builtins().jsCast &&
+         desc.sort() == ComponentSort::Instance &&
+         BuiltinSpecifier(name) == "wasm:js/cast";
+}
+
 // Whether reading the imports reads anything from the imports object.
 static bool NeedsImportsObject(const Component& component) {
   for (const ComponentImport& imp : component.imports()) {
@@ -2276,8 +2290,9 @@ static bool NeedsImportsObject(const Component& component) {
       continue;
     }
 
-    // `wasm:js/global` is provided (if enabled).
-    if (JSGlobalBuiltinPath(component, imp.name()).isNothing()) {
+    // Builtins are provided (if enabled).
+    if (JSGlobalBuiltinPath(component, imp.name()).isNothing() &&
+        !IsJSCastBuiltin(component, imp.name(), desc)) {
       return true;
     }
   }
@@ -2540,6 +2555,88 @@ bool ComponentInstance::dropGuestResource(JSContext* cx,
   return true;
 }
 
+mozilla::Maybe<ComponentJSCastFunc> ComponentInstance::isCastFuncType(
+    const ComponentFuncType& funcType) const {
+  // The function type must take a single borrow param and have a result.
+  if (funcType.paramTypes.length() != 1 ||
+      funcType.paramTypes[0].kind() != ComponentTypeKind::Borrow ||
+      !funcType.resultType) {
+    return mozilla::Nothing();
+  }
+
+  // The function's result may be a `result<T, E>`, as long as E is empty.
+  ComponentType castToType = *funcType.resultType;
+  bool fallible = castToType.kind() == ComponentTypeKind::Result;
+  if (fallible) {
+    ComponentResultType result = castToType.asResult();
+    if (!result.type || result.errorType) {
+      return mozilla::Nothing();
+    }
+    castToType = *result.type;
+  }
+
+  // The type we're casting to must be an own.
+  if (castToType.kind() != ComponentTypeKind::Own) {
+    return mozilla::Nothing();
+  }
+
+  ComponentJSCastFunc cast{
+      component_->runtimeResourceTypeIndexForHandle(funcType.paramTypes[0]),
+      component_->runtimeResourceTypeIndexForHandle(castToType), fallible};
+
+  // Both the `from` and `to` types must be host resource types.
+  if (!component().isHostResourceType(cast.from) ||
+      !component().isHostResourceType(cast.to)) {
+    return mozilla::Nothing();
+  }
+
+  return mozilla::Some(cast);
+}
+
+bool ComponentInstance::readCastImports(
+    JSContext* cx, const ComponentInstanceType& instanceType) const {
+  for (const ComponentInstanceTypeExport& exp : instanceType.exports()) {
+    // Every export must be a func with a cast function type.
+    if (exp.desc.sort() != ComponentSort::Func ||
+        !isCastFuncType(exp.desc.asFunc().asFunc())) {
+      mozilla::Span<const char> label = exp.name.name.utf8Bytes();
+      UniqueChars chars = DuplicateString(cx, label.data(), label.size());
+      if (chars) {
+        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                 JSMSG_WASM_COMPONENT_BAD_CAST_IMPORT,
+                                 chars.get());
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+mozilla::Maybe<ComponentJSCastFunc> ComponentInstance::getImportedCast(
+    ComponentItem func, const ComponentFuncType& funcType) const {
+  // The func must be an export alias of an instance.
+  if (func.kind() != ComponentItem::ItemKind::Alias) {
+    return mozilla::Nothing();
+  }
+
+  // The instance must be imported.
+  ComponentItem instance = component_->instances()[func.aliasInstanceIndex()];
+  if (instance.kind() != ComponentItem::ItemKind::Import) {
+    return mozilla::Nothing();
+  }
+
+  // The import must be from `wasm:js/cast`.
+  const ComponentImport& imp = component_->imports()[instance.itemIndex()];
+  if (!IsJSCastBuiltin(*component_, imp.name(), imp.externDesc())) {
+    return mozilla::Nothing();
+  }
+
+  // The function type is validated to be a cast by readCastImports.
+  mozilla::Maybe<ComponentJSCastFunc> cast = isCastFuncType(funcType);
+  MOZ_ASSERT(cast, "checked by readCastImports");
+  return cast;
+}
+
 // Checks if we can use the BrandCheckPrototype fast path.
 static bool HasDefaultInstanceOf(JSContext* cx, HandleObject ctor,
                                  MutableHandleObject proto) {
@@ -2695,6 +2792,10 @@ bool ComponentInstance::readImport(JSContext* cx, ImportScope& scope,
   }
 
   result.set(nullptr);
+
+  if (scope.resolveBuiltins && IsJSCastBuiltin(*component_, name, desc)) {
+    return readCastImports(cx, desc.asInstance().asInstance());
+  }
 
   Rooted<JSAtom*> jsName(
       cx, ComponentJSName(cx, name, desc.sort() == ComponentSort::Type));
@@ -3104,7 +3205,30 @@ bool ComponentInstance::getLoweredFunc(JSContext* cx,
     return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
   }
 
-  // The JS-API links a function that traps for an import that isn't callable.
+  const ComponentFuncType& funcType =
+      component_->getTypeForFunc(lowered.funcIndex).asFunc();
+  Rooted<WasmComponentInstanceObject*> instanceObj(cx, object());
+  ComponentCanonOptValues opts(cx);
+  if (!getCanonOptValues(cx, instantiation, lowered.canonOpts, &opts)) {
+    return false;
+  }
+
+  // If this is a `wasm:js/cast` import, then lower an optimized function that
+  // just does the cast.
+  mozilla::Maybe<ComponentJSCastFunc> cast = getImportedCast(func, funcType);
+  if (cast) {
+    RootedFunction result(cx);
+    if (!CreateCastFunction(cx, instanceObj, funcType, lowered, *cast, opts,
+                            &result)) {
+      return false;
+    }
+    loweredFuncs[coreFuncIndex].set(result);
+    val.setObject(*result);
+    return true;
+  }
+
+  // Get the imported function to call. The JS-API links a function that traps
+  // for an import that isn't callable.
   RootedObject hostCallable(cx);
   if (!getImportedValue(cx, instantiation, func, &hostCallable)) {
     return false;
@@ -3113,14 +3237,9 @@ bool ComponentInstance::getLoweredFunc(JSContext* cx,
     return GenerateDummyLoweredFunc(cx, &coreFuncType, val);
   }
 
-  Rooted<WasmComponentInstanceObject*> instanceObj(cx, object());
-  ComponentCanonOptValues opts(cx);
   RootedFunction result(cx);
-  if (!getCanonOptValues(cx, instantiation, lowered.canonOpts, &opts) ||
-      !CreateLoweredFunction(
-          cx, instanceObj,
-          component_->getTypeForFunc(lowered.funcIndex).asFunc(), lowered,
-          hostCallable, opts, &result)) {
+  if (!CreateLoweredFunction(cx, instanceObj, funcType, lowered, hostCallable,
+                             opts, &result)) {
     return false;
   }
   loweredFuncs[coreFuncIndex].set(result);

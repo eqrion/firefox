@@ -207,6 +207,7 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
 
     RootedValue jsStringModule(cx, StringValue(cx->names().jsStringModule));
     RootedValue jsGlobalModule(cx, StringValue(cx->names().jsGlobalModule));
+    RootedValue jsCastModule(cx, StringValue(cx->names().jsCastModule));
     RootedValue nextBuiltin(cx);
     while (true) {
       bool done;
@@ -225,10 +226,12 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
 
       bool jsStringBuiltins;
       bool isJSGlobalBuiltin;
+      bool isJSCastBuiltin;
       if (!JS::LooselyEqual(cx, nextBuiltin, jsStringModule,
                             &jsStringBuiltins) ||
           !JS::LooselyEqual(cx, nextBuiltin, jsGlobalModule,
-                            &isJSGlobalBuiltin)) {
+                            &isJSGlobalBuiltin) ||
+          !JS::LooselyEqual(cx, nextBuiltin, jsCastModule, &isJSCastBuiltin)) {
         return false;
       }
 
@@ -249,6 +252,16 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
           return false;
         }
         this->componentBuiltins.jsGlobal = true;
+        continue;
+      }
+
+      if (isJSCastBuiltin) {
+        if (this->componentBuiltins.jsCast) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_DUPLICATE_BUILTIN);
+          return false;
+        }
+        this->componentBuiltins.jsCast = true;
         continue;
       }
     }

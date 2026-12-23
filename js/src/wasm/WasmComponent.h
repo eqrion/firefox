@@ -1462,6 +1462,15 @@ struct ComponentHostResourceType {
   void trace(JSTracer* trc);
 };
 
+// A `wasm:js/cast` function from a borrow of the host resource type `from` to
+// an own of the host resource type `to`.
+struct ComponentJSCastFunc {
+  RuntimeResourceTypeIndex from;
+  RuntimeResourceTypeIndex to;
+  // Whether a failed cast returns an error result instead of trapping.
+  bool fallible_;
+};
+
 // A handle in a component instance's handle table.
 struct ComponentResourceHandle {
   // The resource type of the handle, or Nothing for a free slot of the table.
@@ -1698,6 +1707,18 @@ class ComponentInstance {
       JSContext* cx, ComponentInstantiation& instantiation,
       const ComponentInlineExports& inlineExports,
       MutableHandleObject exportsObj);
+
+  // See if the func type is allowed in `wasm:js/casts`.
+  mozilla::Maybe<ComponentJSCastFunc> isCastFuncType(
+      const ComponentFuncType& funcType) const;
+  // Reads the imports for `wasm:js/casts`. This only validates that they're
+  // right. Cast functions are lazily created when lowered.
+  [[nodiscard]] bool readCastImports(
+      JSContext* cx, const ComponentInstanceType& instanceType) const;
+  // Get the cast that `func` was imported as, if any.
+  mozilla::Maybe<ComponentJSCastFunc> getImportedCast(
+      ComponentItem func, const ComponentFuncType& funcType) const;
+
   // Set the JS constructor for an imported resource type, and pick how it will
   // be brand checked.
   [[nodiscard]] bool setHostResourceCtor(JSContext* cx,
