@@ -272,12 +272,12 @@ nsresult ModuleLoader::CompileEmptyJavaScriptModule(
 nsresult ModuleLoader::CompileWasmModuleBytes(
     JSContext* aCx, JS::CompileOptions& aOptions, ModuleLoadRequest* aRequest,
     WasmBytesBuffer& aBytes, JS::MutableHandle<JSObject*> aModuleOut) {
-  JSObject* wasmModule = JS::CompileWasmModule(aCx, aOptions, aBytes);
-  if (!wasmModule) {
+  JSObject* moduleRecord = JS::CompileWasmModuleRecord(aCx, aOptions, aBytes);
+  if (!moduleRecord) {
     return NS_ERROR_FAILURE;
   }
 
-  aModuleOut.set(wasmModule);
+  aModuleOut.set(moduleRecord);
   return NS_OK;
 }
 

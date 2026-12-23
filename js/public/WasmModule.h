@@ -65,7 +65,7 @@ struct ESMCompileResult {
   };
 
   Status status = Status::OutOfMemory;
-  RefPtr<const WasmModule> module;
+  RefPtr<const WasmModule> coreModule;
   UniqueChars error;
   WasmCompileWarnings warnings;
 };
@@ -75,7 +75,7 @@ extern JS_PUBLIC_API ESMCompileResult CompileForESM(
 
 extern JS_PUBLIC_API bool FinishCompileForESM(
     JSContext* cx, const WasmCompileArgs& compileArgs,
-    const ESMCompileResult& compileResult, MutableHandleObject moduleObj);
+    const ESMCompileResult& compileResult, MutableHandleObject moduleSource);
 
 }  // namespace JS
 

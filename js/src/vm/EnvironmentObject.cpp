@@ -498,7 +498,7 @@ ModuleEnvironmentObject* ModuleEnvironmentObject::createSynthetic(
 }
 
 /* static */
-ModuleEnvironmentObject* ModuleEnvironmentObject::createForWasmModule(
+ModuleEnvironmentObject* ModuleEnvironmentObject::createForWasmModuleRecord(
     JSContext* cx, Handle<ModuleObject*> module,
     Handle<ExportNameVector> exportNames) {
   Rooted<SharedShape*> shape(
@@ -618,7 +618,7 @@ bool ModuleEnvironmentObject::getProperty(JSContext* cx, HandleObject obj,
 
   Rooted<ModuleEnvironmentObject*> self(cx,
                                         &obj->as<ModuleEnvironmentObject>());
-  if (self->module().isWasmModule()) {
+  if (self->module().isWasmModuleRecord()) {
     prop = self->lookup(cx, id);
     if (prop && prop->isDataProperty() &&
         self->hasWasmMutableGlobalBinding(prop->slot())) {
@@ -663,7 +663,7 @@ bool ModuleEnvironmentObject::getOwnPropertyDescriptor(
 
   Rooted<ModuleEnvironmentObject*> self(cx,
                                         &obj->as<ModuleEnvironmentObject>());
-  if (self->module().isWasmModule()) {
+  if (self->module().isWasmModuleRecord()) {
     prop = self->lookup(cx, id);
     if (prop && prop->isDataProperty() &&
         self->hasWasmMutableGlobalBinding(prop->slot())) {

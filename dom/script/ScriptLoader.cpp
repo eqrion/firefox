@@ -2830,15 +2830,15 @@ Task::TaskResult WasmCompileTask::RunTask() {
 
 bool WasmCompileTask::StealResult(JSContext* aCx,
                                   JS::MutableHandle<JSObject*> aModuleOut) {
-  JS::Rooted<JSObject*> wasmModuleObject(aCx);
+  JS::Rooted<JSObject*> moduleSource(aCx);
 
   MutexAutoLock lock(mMutex);
   if (!JS::FinishCompileForESM(aCx, *mCompileArgs, mCompileResult,
-                               &wasmModuleObject)) {
+                               &moduleSource)) {
     return false;
   }
 
-  aModuleOut.set(JS::CreateWasmModule(aCx, wasmModuleObject));
+  aModuleOut.set(JS::CreateWasmModuleRecord(aCx, moduleSource));
   return !!aModuleOut;
 }
 

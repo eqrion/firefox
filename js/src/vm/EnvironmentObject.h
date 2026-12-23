@@ -750,7 +750,7 @@ class ModuleEnvironmentObject : public DisposableEnvironmentObject {
                                          Handle<ModuleObject*> module);
   static ModuleEnvironmentObject* createSynthetic(JSContext* cx,
                                                   Handle<ModuleObject*> module);
-  static ModuleEnvironmentObject* createForWasmModule(
+  static ModuleEnvironmentObject* createForWasmModuleRecord(
       JSContext* cx, Handle<ModuleObject*> module,
       Handle<ExportNameVector> exportNames);
 

@@ -719,10 +719,11 @@ JS_PUBLIC_API JS::ESMCompileResult JS::CompileForESM(
   // Step 2. Compile the WebAssembly module stableBytes and store the result
   //         as module.
   ESMCompileResult result;
-  result.module = CompileModule(static_cast<const CompileArgs&>(compileArgs),
-                                BytecodeBufferOrSource(bytecodeSource),
-                                &result.error, &result.warnings, nullptr);
-  if (result.module) {
+  result.coreModule =
+      CompileModule(static_cast<const CompileArgs&>(compileArgs),
+                    BytecodeBufferOrSource(bytecodeSource), &result.error,
+                    &result.warnings, nullptr);
+  if (result.coreModule) {
     result.status = ESMCompileResult::Status::Success;
   } else if (result.error) {
     result.status = ESMCompileResult::Status::Failed;
@@ -734,12 +735,14 @@ JS_PUBLIC_API JS::ESMCompileResult JS::CompileForESM(
 
 JS_PUBLIC_API bool JS::FinishCompileForESM(
     JSContext* cx, const WasmCompileArgs& compileArgs,
-    const JS::ESMCompileResult& compileResult, MutableHandleObject moduleObj) {
+    const JS::ESMCompileResult& compileResult,
+    MutableHandleObject moduleSource) {
   MOZ_ASSERT(!cx->zone()->isAtomsZone());
   AssertHeapIsIdle();
   CHECK_THREAD(cx);
 
-  const Module* module = static_cast<const Module*>(compileResult.module.get());
+  const Module* module =
+      static_cast<const Module*>(compileResult.coreModule.get());
 
   if (!ReportCompileWarnings(cx, compileResult.warnings)) {
     return false;
@@ -852,17 +855,17 @@ JS_PUBLIC_API bool JS::FinishCompileForESM(
     }
   }
 
-  moduleObj.set(wasmModuleObject);
+  moduleSource.set(wasmModuleObject);
   return true;
 }
 
-bool wasm::GetModuleExportNames(
-    JSContext* cx, HandleObject wasmModuleObject,
+bool wasm::GetModuleSourceExportNames(
+    JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<JSString*>> exportNames) {
   MOZ_ASSERT(exportNames.empty());
 
   const ModuleMetadata& moduleMeta =
-      wasmModuleObject->as<WasmModuleObject>().module().moduleMeta();
+      moduleSource->as<WasmModuleObject>().module().moduleMeta();
 
   if (!exportNames.reserve(moduleMeta.exports.length())) {
     ReportOutOfMemory(cx);
@@ -883,12 +886,12 @@ bool wasm::GetModuleExportNames(
   return true;
 }
 
-bool wasm::GetModuleImports(
-    JSContext* cx, HandleObject wasmModuleObject,
+bool wasm::GetModuleSourceImports(
+    JSContext* cx, HandleObject moduleSource,
     MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports) {
   MOZ_ASSERT(imports.empty());
 
-  const Module& module = wasmModuleObject->as<WasmModuleObject>().module();
+  const Module& module = moduleSource->as<WasmModuleObject>().module();
 
   ImportPtrVector externalImports;
   if (!GetExternalImports(cx, module, &externalImports)) {
@@ -926,7 +929,7 @@ bool wasm::GetModuleImports(
 
 #ifdef NIGHTLY_BUILD
 // https://webassembly.github.io/esm-integration/js-api/index.html#module-execution
-bool js::WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record) {
+bool js::ExecuteWasmCoreModule(JSContext* cx, Handle<ModuleObject*> record) {
   // Step 1. Assert: promiseCapability was not provided.
 
   // Step 2. Let record be this WebAssembly Module Record.
@@ -1082,7 +1085,7 @@ bool js::WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record) {
     RootedId resolvedName(cx, AtomToId(resolvedBinding->bindingName()));
 
     // Step 9.8. If resolvedModule is a WebAssembly Module Record,
-    if (resolvedModule->isWasmModule()) {
+    if (resolvedModule->isWasmModuleRecord()) {
       // Step 9.8.1. If resolvedModule.[[Instance]] is ~empty~, throw a
       //             LinkError exception.
       Rooted<JSObject*> resolvedInstance(cx, resolvedModule->wasmInstance());
@@ -1325,7 +1328,7 @@ static bool WebAssembly_namespaceInstance(JSContext* cx, unsigned argc,
   //         a TypeError exception.
   // Step 3. Let module be namespace.[[Module]].
   ModuleObject& module = unwrapped->as<ModuleNamespaceObject>().module();
-  if (!module.isWasmModule()) {
+  if (!module.isWasmModuleRecord()) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                               JSMSG_WASM_ESM_BAD_NAMESPACE);
     return false;

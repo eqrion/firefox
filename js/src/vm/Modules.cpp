@@ -374,7 +374,7 @@ JS_PUBLIC_API JSObject* JS::CreateDefaultExportSyntheticModule(
 }
 
 // https://webassembly.github.io/esm-integration/js-api/index.html#esm-integration
-JS_PUBLIC_API JSObject* JS::CompileWasmModule(
+JS_PUBLIC_API JSObject* JS::CompileWasmModuleRecord(
     JSContext* cx, const ReadOnlyCompileOptions& options,
     js::Vector<uint8_t, 0, js::MallocAllocPolicy>& srcBuf) {
   MOZ_ASSERT(!cx->zone()->isAtomsZone());
@@ -396,22 +396,21 @@ JS_PUBLIC_API JSObject* JS::CompileWasmModule(
   ESMCompileResult compileResult =
       CompileForESM(*compileArgs, srcBuf.begin(), srcBuf.length());
 
-  RootedObject wasmModuleObject(cx);
-  if (!FinishCompileForESM(cx, *compileArgs, compileResult,
-                           &wasmModuleObject)) {
+  RootedObject moduleSource(cx);
+  if (!FinishCompileForESM(cx, *compileArgs, compileResult, &moduleSource)) {
     return nullptr;
   }
 
-  return CreateWasmModule(cx, wasmModuleObject);
+  return CreateWasmModuleRecord(cx, moduleSource);
 }
 
-static bool GetWasmExportNameAtoms(
-    JSContext* cx, Handle<JSObject*> wasmModuleObject,
+static bool GetModuleSourceExportNameAtoms(
+    JSContext* cx, Handle<JSObject*> moduleSource,
     MutableHandle<ExportNameVector> exportNames) {
   MOZ_ASSERT(exportNames.empty());
 
   JS::RootedVector<JSString*> exportNameStrings(cx);
-  if (!wasm::GetModuleExportNames(cx, wasmModuleObject, &exportNameStrings)) {
+  if (!wasm::GetModuleSourceExportNames(cx, moduleSource, &exportNameStrings)) {
     return false;
   }
 
@@ -433,8 +432,8 @@ static bool GetWasmExportNameAtoms(
   return true;
 }
 
-JS_PUBLIC_API JSObject* JS::CreateWasmModule(
-    JSContext* cx, Handle<JSObject*> wasmModuleObject) {
+JS_PUBLIC_API JSObject* JS::CreateWasmModuleRecord(
+    JSContext* cx, Handle<JSObject*> moduleSource) {
   MOZ_ASSERT(!cx->zone()->isAtomsZone());
   AssertHeapIsIdle();
   CHECK_THREAD(cx);
@@ -444,10 +443,10 @@ JS_PUBLIC_API JSObject* JS::CreateWasmModule(
     return nullptr;
   }
 
-  moduleObject->initModuleSourceSlot(wasmModuleObject);
+  moduleObject->initModuleSourceSlot(moduleSource);
 
-  Rooted<ScriptSourceObject*> sso(cx,
-                                  ScriptSourceObject::createForWasmModule(cx));
+  Rooted<ScriptSourceObject*> sso(
+      cx, ScriptSourceObject::createForWasmModuleRecord(cx));
   if (!sso) {
     return nullptr;
   }
@@ -467,7 +466,7 @@ JS_PUBLIC_API JSObject* JS::CreateWasmModule(
   // linking can reach an importer before InitializeEnvironment has run for
   // this record.
   Rooted<ExportNameVector> exportNames(cx);
-  if (!GetWasmExportNameAtoms(cx, wasmModuleObject, &exportNames)) {
+  if (!GetModuleSourceExportNameAtoms(cx, moduleSource, &exportNames)) {
     return nullptr;
   }
 
@@ -476,7 +475,7 @@ JS_PUBLIC_API JSObject* JS::CreateWasmModule(
   }
 
   JS::RootedVector<std::pair<JSString*, JSString*>> wasmImports(cx);
-  if (!wasm::GetModuleImports(cx, wasmModuleObject, &wasmImports)) {
+  if (!wasm::GetModuleSourceImports(cx, moduleSource, &wasmImports)) {
     return nullptr;
   }
 
@@ -681,7 +680,7 @@ JS_PUBLIC_API JSScript* JS::GetModuleScript(JS::HandleObject moduleRecord) {
   auto& module = moduleRecord->as<ModuleObject>();
 
   // Synthetic modules and wasm modules do not have a script.
-  if (module.hasSyntheticModuleFields() || module.isWasmModule()) {
+  if (module.hasSyntheticModuleFields() || module.isWasmModuleRecord()) {
     return nullptr;
   }
 
@@ -820,10 +819,11 @@ static bool SyntheticModuleResolveExport(JSContext* cx,
                                          MutableHandle<Value> result,
                                          ModuleErrorInfo* errorInfoOut);
 #ifdef NIGHTLY_BUILD
-static bool WasmModuleResolveExport(JSContext* cx, Handle<ModuleObject*> module,
-                                    Handle<JSAtom*> exportName,
-                                    MutableHandle<Value> result,
-                                    ModuleErrorInfo* errorInfoOut);
+static bool WasmModuleRecordResolveExport(JSContext* cx,
+                                          Handle<ModuleObject*> module,
+                                          Handle<JSAtom*> exportName,
+                                          MutableHandle<Value> result,
+                                          ModuleErrorInfo* errorInfoOut);
 #endif
 static ModuleNamespaceObject* ModuleNamespaceCreate(
     JSContext* cx, Handle<ModuleObject*> module,
@@ -927,13 +927,13 @@ static bool SyntheticModuleGetExportedNames(
 }
 
 #ifdef NIGHTLY_BUILD
-static bool WasmModuleGetExportedNames(
+static bool WasmModuleRecordGetExportedNames(
     JSContext* cx, Handle<ModuleObject*> module,
     MutableHandle<ExportNameVector> exportedNames) {
   MOZ_ASSERT(exportedNames.empty());
 
-  Rooted<JSObject*> wasmModuleObject(cx, module->moduleSource());
-  return GetWasmExportNameAtoms(cx, wasmModuleObject, exportedNames);
+  Rooted<JSObject*> moduleSource(cx, module->moduleSource());
+  return GetModuleSourceExportNameAtoms(cx, moduleSource, exportedNames);
 }
 #endif
 
@@ -994,8 +994,8 @@ static bool ModuleGetExportedNames(
   }
 
 #ifdef NIGHTLY_BUILD
-  if (module->isWasmModule()) {
-    return WasmModuleGetExportedNames(cx, module, exportedNames);
+  if (module->isWasmModuleRecord()) {
+    return WasmModuleRecordGetExportedNames(cx, module, exportedNames);
   }
 #endif
 
@@ -1137,9 +1137,9 @@ static bool ModuleResolveExportWithResolveSet(
   }
 
 #ifdef NIGHTLY_BUILD
-  if (module->isWasmModule()) {
-    return WasmModuleResolveExport(cx, module, exportName, result,
-                                   errorInfoOut);
+  if (module->isWasmModuleRecord()) {
+    return WasmModuleRecordResolveExport(cx, module, exportName, result,
+                                         errorInfoOut);
   }
 #endif
 
@@ -1438,12 +1438,13 @@ static bool SyntheticModuleResolveExport(JSContext* cx,
 }
 
 #ifdef NIGHTLY_BUILD
-static bool WasmModuleResolveExport(JSContext* cx, Handle<ModuleObject*> module,
-                                    Handle<JSAtom*> exportName,
-                                    MutableHandle<Value> result,
-                                    ModuleErrorInfo* errorInfoOut) {
+static bool WasmModuleRecordResolveExport(JSContext* cx,
+                                          Handle<ModuleObject*> module,
+                                          Handle<JSAtom*> exportName,
+                                          MutableHandle<Value> result,
+                                          ModuleErrorInfo* errorInfoOut) {
   Rooted<ExportNameVector> exportNames(cx);
-  if (!WasmModuleGetExportedNames(cx, module, &exportNames)) {
+  if (!WasmModuleRecordGetExportedNames(cx, module, &exportNames)) {
     return false;
   }
 
@@ -1893,11 +1894,11 @@ static bool ModuleInitializeEnvironment(JSContext* cx,
 
 #ifdef NIGHTLY_BUILD
 // https://webassembly.github.io/esm-integration/js-api/index.html#module-declaration-environment-setup
-static bool WasmModuleInitializeEnvironment(JSContext* cx,
-                                            Handle<ModuleObject*> module) {
+static bool WasmModuleRecordInitializeEnvironment(
+    JSContext* cx, Handle<ModuleObject*> module) {
   MOZ_ASSERT(module->status() == ModuleStatus::Linking);
 
-  // The environment was created already by CreateWasmModule.
+  // The environment was created already by CreateWasmModuleRecord.
   // Here we just validate that the imports resolve correctly.
   Rooted<ModuleRequestObject*> moduleRequest(cx);
   Rooted<ModuleObject*> importedModule(cx);
@@ -2347,8 +2348,8 @@ static bool InnerModuleLinking(JSContext* cx, Handle<ModuleObject*> module,
 
   // Step 10. Perform ? module.InitializeEnvironment().
 #ifdef NIGHTLY_BUILD
-  if (module->isWasmModule()) {
-    if (!WasmModuleInitializeEnvironment(cx, module)) {
+  if (module->isWasmModuleRecord()) {
+    if (!WasmModuleRecordInitializeEnvironment(cx, module)) {
       return false;
     }
   } else {

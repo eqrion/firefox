@@ -699,7 +699,8 @@ ScriptSourceObject* ScriptSourceObject::create(JSContext* cx,
 }
 
 /* static */
-ScriptSourceObject* ScriptSourceObject::createForWasmModule(JSContext* cx) {
+ScriptSourceObject* ScriptSourceObject::createForWasmModuleRecord(
+    JSContext* cx) {
   ScriptSourceObject* obj =
       NewObjectWithGivenProto<ScriptSourceObject>(cx, nullptr);
   if (!obj) {

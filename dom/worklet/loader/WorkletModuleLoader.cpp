@@ -131,7 +131,7 @@ nsresult WorkletModuleLoader::CompileJavaScriptOrWasmModule(
   if (aRequest->HasWasmMimeTypeEssence()) {
     MOZ_ASSERT(aRequest->IsWasmBytes());
     JSObject* wasmModule =
-        JS::CompileWasmModule(aCx, aOptions, aRequest->WasmBytes());
+        JS::CompileWasmModuleRecord(aCx, aOptions, aRequest->WasmBytes());
     if (!wasmModule) {
       return NS_ERROR_FAILURE;
     }

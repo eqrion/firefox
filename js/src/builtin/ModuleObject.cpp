@@ -1400,7 +1400,7 @@ JSObject* ModuleObject::moduleSource() const {
   return &value.toObject();
 }
 
-bool ModuleObject::isWasmModule() const {
+bool ModuleObject::isWasmModuleRecord() const {
   JSObject* source = moduleSource();
   return source && source->is<WasmModuleObject>();
 }
@@ -1511,7 +1511,7 @@ const char* ModuleObject::filename() const {
   }
   ScriptSourceObject* sso = cyclicModuleFields()->scriptSourceObject;
   if (!sso->hasSource()) {
-    MOZ_ASSERT(isWasmModule());
+    MOZ_ASSERT(isWasmModuleRecord());
     const wasm::Module& module =
         moduleSource()->as<WasmModuleObject>().module();
     const char* source = module.codeMeta().scriptedCaller().source.get();
@@ -1796,8 +1796,8 @@ bool ModuleObject::execute(JSContext* cx, Handle<ModuleObject*> self) {
   }
 #endif
 #ifdef NIGHTLY_BUILD
-  if (self->isWasmModule()) {
-    return WasmModuleExecute(cx, self);
+  if (self->isWasmModuleRecord()) {
+    return ExecuteWasmCoreModule(cx, self);
   }
 #endif
 
@@ -1933,7 +1933,8 @@ bool ModuleObject::createWasmEnvironment(JSContext* cx,
                                          Handle<ModuleObject*> self,
                                          Handle<ExportNameVector> exportNames) {
   Rooted<ModuleEnvironmentObject*> env(
-      cx, ModuleEnvironmentObject::createForWasmModule(cx, self, exportNames));
+      cx, ModuleEnvironmentObject::createForWasmModuleRecord(cx, self,
+                                                             exportNames));
   if (!env) {
     return false;
   }

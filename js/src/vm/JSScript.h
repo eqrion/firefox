@@ -1325,7 +1325,7 @@ class ScriptSourceObject : public NativeObject {
 
   static ScriptSourceObject* create(JSContext* cx, ScriptSource* source);
 
-  static ScriptSourceObject* createForWasmModule(JSContext* cx);
+  static ScriptSourceObject* createForWasmModuleRecord(JSContext* cx);
 
   // Initialize those properties of this ScriptSourceObject whose values
   // are provided by |options|, re-wrapping as necessary.
