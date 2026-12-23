@@ -842,6 +842,30 @@
   fail_mode: Infallible
   uses_memory: false
 
+- op: ComponentJSValueDistinguishableKind
+  symbolic_address:
+    name: ComponentJSValueDistinguishableKind
+    type: Args_Int32_GeneralGeneral
+    needs_thunk: true
+  entry: ComponentJSValueDistinguishableKind
+  export: componentJSValueDistinguishableKind
+  params:
+    - 'externref'
+  result: 'i32'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
+- op: ComponentThrowNoUnionCase
+  symbolic_address:
+    name: ComponentThrowNoUnionCase
+    type: Args_Int32_General
+    needs_thunk: true
+  entry: ComponentThrowNoUnionCase
+  export: componentThrowNoUnionCase
+  result: 'i32'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
 # Scalar lists.
 - op: ComponentScalarListToJSTypedArray
   symbolic_address:
@@ -1091,6 +1115,37 @@
     - 'i32'
   result: 'i32'
   fail_mode: FailOnInstanceFlag
+  uses_memory: false
+
+- op: ComponentJSValueIsResource
+  symbolic_address:
+    name: ComponentJSValueIsResource
+    type: Args_Int32_GeneralGeneralGeneralInt32
+    needs_thunk: true
+  entry: ComponentJSValueIsResource
+  export: componentJSValueIsResource
+  params:
+    - 'externref'
+    - 'externref'
+    - 'i32'
+  result: 'i32'
+  fail_mode: FailOnNegI32
+  uses_memory: false
+
+- op: ComponentCheckedJSValueToHostResource
+  symbolic_address:
+    name: ComponentCheckedJSValueToHostResource
+    type: Args_Int32_GeneralGeneralGeneralInt32Int32
+    needs_thunk: true
+  entry: ComponentCheckedJSValueToHostResource
+  export: componentCheckedJSValueToHostResource
+  params:
+    - 'externref'
+    - 'externref'
+    - 'i32'
+    - 'i32'
+  result: 'i32'
+  fail_mode: FailOnNegI32
   uses_memory: false
 
 - op: ComponentHostResourceToJSValue

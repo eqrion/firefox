@@ -114,6 +114,17 @@ int32_t ComponentIsJSValueNullOrUndefined(Instance* instance, void* valueRef);
 
 //////////////////////////////////////////////////////////////////////////////
 //
+// Unions.
+
+// Returns the ComponentDistinguishableKind of a value that isn't a resource.
+// Throws a TypeError if it has none.
+int32_t ComponentJSValueDistinguishableKind(Instance* instance, void* valueRef);
+
+// Throws a TypeError for a value that matches no case of a union.
+int32_t ComponentThrowNoUnionCase(Instance* instance);
+
+//////////////////////////////////////////////////////////////////////////////
+//
 // Scalar lists.
 
 // Copies from (ptr, length) into a JS typed array. Traps if the source list
@@ -199,6 +210,14 @@ int32_t ComponentJSValueToHostResource(Instance* instance, void* selfRef,
 int32_t ComponentJSValueToGuestResource(Instance* instance, void* selfRef,
                                         void* valueRef, int32_t rtIndex,
                                         int32_t borrow);
+// Whether a value is a resource of the type.
+int32_t ComponentJSValueIsResource(Instance* instance, void* selfRef,
+                                   void* valueRef, int32_t rtIndex);
+// ComponentJSValueToHostResource for a value that is known to be a resource of
+// the type.
+int32_t ComponentCheckedJSValueToHostResource(Instance* instance, void* selfRef,
+                                              void* valueRef, int32_t rtIndex,
+                                              int32_t borrow);
 // ToJSValue for an own or borrow of an imported resource type. An own is
 // removed from the table, and a borrow is lent to the current call.
 void* ComponentHostResourceToJSValue(Instance* instance, void* selfRef,

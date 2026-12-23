@@ -1261,6 +1261,11 @@ class Component : public JS::WasmComponent {
       const ComponentType& type) const;
   RuntimeResourceTypeIndex runtimeResourceTypeIndexForHandle(
       const ComponentType& type) const;
+  // Whether a resource type is imported by the component.
+  bool isHostResourceType(RuntimeResourceTypeIndex rt) const {
+    return runtimeResourceTypes_[rt.index].kind() ==
+           ComponentTypeKind::SubResource;
+  }
   // Whether a resource type is defined by the component, and not imported.
   bool isGuestResourceType(RuntimeResourceTypeIndex rt) const {
     return runtimeResourceTypes_[rt.index].kind() ==
