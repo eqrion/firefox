@@ -4363,9 +4363,90 @@ bool wasm::GetComponentImportsForESM(
 }
 
 #  ifdef NIGHTLY_BUILD
+// https://github.com/WebAssembly/component-model/blob/main/design/mvp/JS-Reference.md#webassembly-esm-integration
 bool js::ExecuteWasmComponent(JSContext* cx, Handle<ModuleObject*> record) {
-  JS_ReportErrorASCII(cx, "executing a wasm component is not yet implemented");
-  return false;
+  const Component& component =
+      record->moduleSource()->as<WasmComponentObject>().component();
+
+  // Build an imports object from the imported bindings, so that we can share
+  // instantiation with the JS-API.
+  RootedObject importObj(cx, NewPlainObjectWithProto(cx, nullptr));
+  if (!importObj) {
+    return false;
+  }
+
+  // record.[[ImportEntries]] has an entry for each name of ForEachESMImport, in
+  // the same order.
+  size_t entryIndex = 0;
+  auto readImport = [&](Handle<JSAtom*> specifier, bool isInstance,
+                        JS::HandleVector<JSAtom*> bindingNames) {
+    RootedObject instanceObj(cx);
+    if (isInstance) {
+      instanceObj = NewPlainObjectWithProto(cx, nullptr);
+      if (!instanceObj) {
+        return false;
+      }
+    }
+
+    RootedId name(cx);
+    RootedValue value(cx);
+    for (size_t i = 0; i < bindingNames.length(); i++) {
+      MOZ_RELEASE_ASSERT(entryIndex < record->importEntries().size());
+      const ImportEntry& import = record->importEntries()[entryIndex++];
+      MOZ_ASSERT(import.importName() == bindingNames[i]);
+      Rooted<ResolvedBindingObject*> binding(
+          cx, ResolveWasmModuleRecordImport(cx, record, import));
+      if (!binding || !GetResolvedBindingValue(cx, binding, &value)) {
+        return false;
+      }
+      if (isInstance) {
+        name = AtomToId(bindingNames[i]);
+        if (!DefineDataProperty(cx, instanceObj, name, value)) {
+          return false;
+        }
+      }
+    }
+
+    if (isInstance) {
+      value.setObject(*instanceObj);
+    }
+    name = AtomToId(specifier);
+    return DefineDataProperty(cx, importObj, name, value);
+  };
+  if (!ForEachESMImport(cx, component, readImport)) {
+    return false;
+  }
+  MOZ_ASSERT(entryIndex == record->importEntries().size());
+
+  // Instantiate the component.
+  RootedObject proto(cx, GlobalObject::getOrCreatePrototype(
+                             cx, JSProto_WasmComponentInstance));
+  if (!proto) {
+    return false;
+  }
+  Rooted<WasmComponentInstanceObject*> instance(cx);
+  if (!component.instantiate(cx, proto, importObj, &instance)) {
+    return false;
+  }
+
+  // Initialize the export bindings from the exports object.
+  RootedObject exportsObj(cx, &instance->exportsObj());
+  RootedId name(cx);
+  RootedValue value(cx);
+  RootedValueVector exportValues(cx);
+  if (!exportValues.reserve(record->wasmExportNames().length())) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  for (size_t i = 0; i < record->wasmExportNames().length(); i++) {
+    name = AtomToId(record->wasmExportNames()[i]);
+    if (!GetProperty(cx, exportsObj, exportsObj, name, &value)) {
+      return false;
+    }
+    exportValues.infallibleAppend(value);
+  }
+  ModuleObject::initWasmExportBindings(cx, record, exportValues);
+  return true;
 }
 #  endif  // NIGHTLY_BUILD
 

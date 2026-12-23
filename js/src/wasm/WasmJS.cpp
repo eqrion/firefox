@@ -3380,12 +3380,13 @@ static bool IsComponentInstance(HandleValue v) {
 /* static */
 bool WasmComponentInstanceObject::exportsGetterImpl(JSContext* cx,
                                                     const CallArgs& args) {
-  args.rval().setObject(args.thisv()
-                            .toObject()
-                            .as<WasmComponentInstanceObject>()
-                            .getReservedSlotTyped(EXPORTS_SLOT)
-                            .toObject());
+  args.rval().setObject(
+      args.thisv().toObject().as<WasmComponentInstanceObject>().exportsObj());
   return true;
+}
+
+JSObject& WasmComponentInstanceObject::exportsObj() const {
+  return getReservedSlotTyped(EXPORTS_SLOT).toObject();
 }
 
 /* static */

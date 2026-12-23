@@ -620,6 +620,7 @@ class WasmComponentInstanceObject : public NativeObject {
       const RefPtr<const wasm::Component> component, HandleObject importObj);
 
   wasm::ComponentInstance& instance() const;
+  JSObject& exportsObj() const;
 };
 
 // The JS representation of an exported resource type.
