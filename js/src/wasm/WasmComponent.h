@@ -1450,6 +1450,8 @@ struct ComponentHostResourceType {
     Instanceof,
     // Fast path to lookup `proto` on the prototype chain.
     Prototype,
+    // Check for a `wasm:js/callbacks` callback that `ctor` created.
+    Callback,
   };
 
   // The JS constructor that the resource type was read from, or null for a
@@ -1708,6 +1710,11 @@ class ComponentInstance {
       const ComponentInlineExports& inlineExports,
       MutableHandleObject exportsObj);
 
+  // Create the `wasm:js/callbacks` instance for an import.
+  [[nodiscard]] bool readCallbacksImport(
+      JSContext* cx, const ComponentInstanceType& instanceType,
+      MutableHandleObject result);
+
   // See if the func type is allowed in `wasm:js/casts`.
   mozilla::Maybe<ComponentJSCastFunc> isCastFuncType(
       const ComponentFuncType& funcType) const;
@@ -1724,6 +1731,9 @@ class ComponentInstance {
   [[nodiscard]] bool setHostResourceCtor(JSContext* cx,
                                          RuntimeResourceTypeIndex rt,
                                          HandleObject ctor);
+  // Link each callback constructor to the guest resource class implementing it.
+  // This must happen after the exports object is created.
+  void setCallbackImplClasses();
 
   // Create a lifted function for a component func defined in this component,
   // which takes its first parameter as its receiver if `isMethod`.

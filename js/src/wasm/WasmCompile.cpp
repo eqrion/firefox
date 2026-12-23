@@ -207,6 +207,8 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
 
     RootedValue jsStringModule(cx, StringValue(cx->names().jsStringModule));
     RootedValue jsGlobalModule(cx, StringValue(cx->names().jsGlobalModule));
+    RootedValue jsCallbacksModule(cx,
+                                  StringValue(cx->names().jsCallbacksModule));
     RootedValue jsCastModule(cx, StringValue(cx->names().jsCastModule));
     RootedValue nextBuiltin(cx);
     while (true) {
@@ -226,11 +228,14 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
 
       bool jsStringBuiltins;
       bool isJSGlobalBuiltin;
+      bool isJSCallbacksBuiltin;
       bool isJSCastBuiltin;
       if (!JS::LooselyEqual(cx, nextBuiltin, jsStringModule,
                             &jsStringBuiltins) ||
           !JS::LooselyEqual(cx, nextBuiltin, jsGlobalModule,
                             &isJSGlobalBuiltin) ||
+          !JS::LooselyEqual(cx, nextBuiltin, jsCallbacksModule,
+                            &isJSCallbacksBuiltin) ||
           !JS::LooselyEqual(cx, nextBuiltin, jsCastModule, &isJSCastBuiltin)) {
         return false;
       }
@@ -252,6 +257,16 @@ bool FeatureOptions::initFromValue(JSContext* cx, HandleValue val) {
           return false;
         }
         this->componentBuiltins.jsGlobal = true;
+        continue;
+      }
+
+      if (isJSCallbacksBuiltin) {
+        if (this->componentBuiltins.jsCallbacks) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_DUPLICATE_BUILTIN);
+          return false;
+        }
+        this->componentBuiltins.jsCallbacks = true;
         continue;
       }
 
