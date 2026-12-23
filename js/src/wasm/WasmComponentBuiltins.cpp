@@ -18,6 +18,7 @@
 #  include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #  include "util/Unicode.h"
 #  include "vm/BigIntType.h"
+#  include "vm/ErrorObject.h"
 #  include "vm/Interpreter.h"
 #  include "vm/Iteration.h"
 #  include "vm/SharedMem.h"
@@ -1256,6 +1257,15 @@ int32_t wasm::ComponentCheckBorrowsDropped(Instance* instance, void* selfRef) {
 //////////////////////////////////////////////////////////////////////////////
 //
 // Traps and exceptions.
+
+bool wasm::IsPendingTrap(JSContext* cx) {
+  RootedValue exn(cx);
+  if (!cx->isExceptionPending() || !cx->getPendingException(&exn)) {
+    return false;
+  }
+  return exn.isObject() && exn.toObject().is<ErrorObject>() &&
+         exn.toObject().as<ErrorObject>().fromWasmTrap();
+}
 
 int32_t wasm::ComponentTrap(Instance* instance, int32_t reason) {
   MOZ_ASSERT(SASigComponentTrap.failureMode == FailureMode::FailOnNegI32);

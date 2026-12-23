@@ -12,7 +12,6 @@
 #  include "ds/TypedIndex.h"
 #  include "js/CallAndConstruct.h"
 #  include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
-#  include "vm/ErrorObject.h"
 #  include "vm/JSFunction.h"
 #  include "wasm/WasmBinary.h"
 #  include "wasm/WasmBuiltinModule.h"
@@ -3068,15 +3067,6 @@ enum LiftedFunctionSlots {
   // Whether the function takes its first parameter as its receiver.
   LiftedFunctionSlot_IsMethod,
 };
-
-static bool IsPendingTrap(JSContext* cx) {
-  RootedValue exn(cx);
-  if (!cx->isExceptionPending() || !cx->getPendingException(&exn)) {
-    return false;
-  }
-  return exn.isObject() && exn.toObject().is<ErrorObject>() &&
-         exn.toObject().as<ErrorObject>().fromWasmTrap();
-}
 
 // The JS-API's "invoke a component function".
 //

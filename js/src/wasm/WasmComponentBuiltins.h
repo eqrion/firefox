@@ -250,6 +250,9 @@ enum class AdapterTrap : int32_t {
   MayNotLeave,
 };
 
+// Whether the pending exception, if any, is a trap.
+bool IsPendingTrap(JSContext* cx);
+
 // Traps for the given AdapterTrap reason. Always fails.
 int32_t ComponentTrap(Instance* instance, int32_t reason);
 
