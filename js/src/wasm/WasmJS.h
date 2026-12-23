@@ -656,6 +656,9 @@ class WasmComponentResourceObject : public NativeObject {
 
 #ifdef NIGHTLY_BUILD
 bool ExecuteWasmCoreModule(JSContext* cx, Handle<ModuleObject*> record);
+#  ifdef ENABLE_WASM_COMPONENTS
+bool ExecuteWasmComponent(JSContext* cx, Handle<ModuleObject*> record);
+#  endif
 #endif
 
 }  // namespace js

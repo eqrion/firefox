@@ -23,12 +23,13 @@
 #include "vm/Interpreter.h"    // Execute, Lambda, ReportRuntimeLexicalError
 #include "vm/ModuleBuilder.h"  // js::ModuleBuilder
 #include "vm/Modules.h"
-#include "vm/PlainObject.h"    // js::PlainObject
-#include "vm/PromiseObject.h"  // js::PromiseObject
-#include "vm/SharedStencil.h"  // js::GCThingIndex
-#include "vm/StringType.h"     // js::IdToPrintableUTF8
-#include "wasm/WasmJS.h"       // js::WasmModuleObject
-#include "wasm/WasmModule.h"   // js::wasm::Module
+#include "vm/PlainObject.h"      // js::PlainObject
+#include "vm/PromiseObject.h"    // js::PromiseObject
+#include "vm/SharedStencil.h"    // js::GCThingIndex
+#include "vm/StringType.h"       // js::IdToPrintableUTF8
+#include "wasm/WasmComponent.h"  // js::wasm::Component
+#include "wasm/WasmJS.h"         // js::WasmModuleObject
+#include "wasm/WasmModule.h"     // js::wasm::Module
 
 #include "gc/GCContext-inl.h"
 #include "gc/StableCellHasher-inl.h"
@@ -1414,8 +1415,21 @@ JSObject* ModuleObject::moduleSource() const {
 }
 
 bool ModuleObject::isWasmModuleRecord() const {
+  return isWasmCoreModuleRecord() || isWasmComponentRecord();
+}
+
+bool ModuleObject::isWasmCoreModuleRecord() const {
   JSObject* source = moduleSource();
   return source && source->is<WasmModuleObject>();
+}
+
+bool ModuleObject::isWasmComponentRecord() const {
+#ifdef ENABLE_WASM_COMPONENTS
+  JSObject* source = moduleSource();
+  return source && source->is<WasmComponentObject>();
+#else
+  return false;
+#endif
 }
 
 #ifdef NIGHTLY_BUILD
@@ -1525,9 +1539,19 @@ const char* ModuleObject::filename() const {
   ScriptSourceObject* sso = cyclicModuleFields()->scriptSourceObject;
   if (!sso->hasSource()) {
     MOZ_ASSERT(isWasmModuleRecord());
-    const wasm::Module& module =
-        moduleSource()->as<WasmModuleObject>().module();
-    const char* source = module.codeMeta().scriptedCaller().source.get();
+    const char* source = nullptr;
+#ifdef ENABLE_WASM_COMPONENTS
+    if (isWasmComponentRecord()) {
+      const wasm::Component& component =
+          moduleSource()->as<WasmComponentObject>().component();
+      source = component.scriptedCaller().source.get();
+    } else
+#endif
+    {
+      const wasm::Module& module =
+          moduleSource()->as<WasmModuleObject>().module();
+      source = module.codeMeta().scriptedCaller().source.get();
+    }
     return source ? source : "(unknown)";
   }
   return sso->source()->filename();
@@ -1809,9 +1833,14 @@ bool ModuleObject::execute(JSContext* cx, Handle<ModuleObject*> self) {
   }
 #endif
 #ifdef NIGHTLY_BUILD
-  if (self->isWasmModuleRecord()) {
+  if (self->isWasmCoreModuleRecord()) {
     return ExecuteWasmCoreModule(cx, self);
   }
+#  ifdef ENABLE_WASM_COMPONENTS
+  if (self->isWasmComponentRecord()) {
+    return ExecuteWasmComponent(cx, self);
+  }
+#  endif
 #endif
 
   RootedScript script(cx, self->script());
@@ -1954,28 +1983,35 @@ bool ModuleObject::createWasmEnvironment(
 
   // The export bindings are immutable and remain uninitialized until the
   // module is executed, so that reading one before then is a reference error.
-  const wasm::Module& module =
-      self->moduleSource()->as<WasmModuleObject>().module();
-  const auto& exports = module.moduleMeta().exports;
-  const auto& globals = module.codeMeta().globals;
-  MOZ_ASSERT(exports.length() == exportNames.length());
-  RootedValue value(cx);
-  for (uint32_t i = 0; i < exports.length(); i++) {
-    value.setMagic(JS_UNINITIALIZED_LEXICAL);
-    const wasm::Export& exp = exports[i];
-    // Exported mutable globals instead get a WasmMutableGlobalBindingObject
-    // that is initialized in place on execution and never replaced.
-    if (exp.kind() == wasm::DefinitionKind::Global) {
+  for (uint32_t i = 0; i < exportNames.length(); i++) {
+    env->setAliasedBinding(env->firstSyntheticValueSlot() + i,
+                           MagicValue(JS_UNINITIALIZED_LEXICAL));
+  }
+
+  // Exported mutable globals of a core module instead get a
+  // WasmMutableGlobalBindingObject that is initialized in place on execution
+  // and never replaced.
+  if (self->isWasmCoreModuleRecord()) {
+    const wasm::Module& module =
+        self->moduleSource()->as<WasmModuleObject>().module();
+    const auto& exports = module.moduleMeta().exports;
+    const auto& globals = module.codeMeta().globals;
+    MOZ_ASSERT(exports.length() == exportNames.length());
+    for (uint32_t i = 0; i < exports.length(); i++) {
+      const wasm::Export& exp = exports[i];
+      if (exp.kind() != wasm::DefinitionKind::Global) {
+        continue;
+      }
       const wasm::GlobalDesc& global = globals[exp.globalIndex()];
       if (global.isMutable() && global.type().isExposable()) {
         auto* binding = WasmMutableGlobalBindingObject::create(cx);
         if (!binding) {
           return false;
         }
-        value.setObject(*binding);
+        env->setAliasedBinding(env->firstSyntheticValueSlot() + i,
+                               ObjectValue(*binding));
       }
     }
-    env->setAliasedBinding(env->firstSyntheticValueSlot() + i, value);
   }
 
   self->setInitialEnvironment(env);

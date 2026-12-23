@@ -218,15 +218,16 @@ extern JS_PUBLIC_API JSObject* CreateDefaultExportSyntheticModule(
     JSContext* cx, Handle<Value> defaultExport);
 
 /**
- * Compile the given wasm source buffer as a module record.
+ * Compile the given wasm source buffer, which is either a module or a
+ * component, as a module record.
  */
 extern JS_PUBLIC_API JSObject* CompileWasmModuleRecord(
     JSContext* cx, const ReadOnlyCompileOptions& options,
     js::Vector<uint8_t, 0, js::MallocAllocPolicy>& srcBuf);
 
 /**
- * Create a module record for a WebAssembly.Module object produced by
- * JS::FinishCompileForESM.
+ * Create a module record for a WebAssembly.Module or WebAssembly.Component
+ * object produced by JS::FinishCompileForESM.
  */
 extern JS_PUBLIC_API JSObject* CreateWasmModuleRecord(
     JSContext* cx, Handle<JSObject*> moduleSource);

@@ -16,6 +16,7 @@
 #  include <algorithm>
 
 #  include "builtin/FinalizationRegistryObject.h"
+#  include "builtin/ModuleObject.h"
 #  include "js/CallAndConstruct.h"
 #  include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #  include "js/Printf.h"                // JS_smprintf
@@ -4360,6 +4361,13 @@ bool wasm::GetComponentImportsForESM(
                             return true;
                           });
 }
+
+#  ifdef NIGHTLY_BUILD
+bool js::ExecuteWasmComponent(JSContext* cx, Handle<ModuleObject*> record) {
+  JS_ReportErrorASCII(cx, "executing a wasm component is not yet implemented");
+  return false;
+}
+#  endif  // NIGHTLY_BUILD
 
 static const char* ComponentSortKeyword(ComponentSort sort) {
   switch (sort) {

@@ -583,7 +583,11 @@ class ModuleObject : public NativeObject {
   ModuleNamespaceObject* maybeDeferredNamespace() const;
   void setDeferredNamespace(Handle<ModuleNamespaceObject*> ns);
   JSObject* moduleSource() const;
+  // Whether this is a WebAssembly Module Record, and whether its module source
+  // is a WebAssembly.Module or a WebAssembly.Component.
   bool isWasmModuleRecord() const;
+  bool isWasmCoreModuleRecord() const;
+  bool isWasmComponentRecord() const;
 #ifdef NIGHTLY_BUILD
   JSObject* wasmInstance() const;
   void setWasmInstance(JSObject* instance);
