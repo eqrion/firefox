@@ -1442,6 +1442,26 @@ struct ComponentGuestResourceClass {
   void trace(JSTracer* trc);
 };
 
+// A resource type imported by a component is a 'host resource type'.
+struct ComponentHostResourceType {
+  // How to check if a JS value is this type.
+  enum class Brand : uint8_t {
+    // Use 'instanceof' with `ctor`.
+    Instanceof,
+    // Fast path to lookup `proto` on the prototype chain.
+    Prototype,
+  };
+
+  // The JS constructor that the resource type was read from, or null for a
+  // resource type defined by the component.
+  HeapPtr<JSObject*> ctor;
+  // The prototype to look for with Brand::Prototype, or else null.
+  HeapPtr<JSObject*> proto;
+  Brand brand = Brand::Instanceof;
+
+  void trace(JSTracer* trc);
+};
+
 // A handle in a component instance's handle table.
 struct ComponentResourceHandle {
   // The resource type of the handle, or Nothing for a free slot of the table.
@@ -1578,12 +1598,12 @@ class ComponentInstance {
       mozilla::Vector<ComponentCallScope, 0, SystemAllocPolicy>;
   CallScopeVector callScopes_;
 
-  // The JS constructor that each imported resource type was read from, or null
-  // for defined resource types. Indexed by RuntimeResourceTypeIndex. We keep
-  // this after instantiation because we may need them for 'instanceof' checks.
-  using HostResourceCtorVector =
-      GCVector<HeapPtr<JSObject*>, 0, SystemAllocPolicy>;
-  HostResourceCtorVector hostResourceCtors_;
+  // The host resource type record for each imported resource type in this
+  // component. Indexed by RuntimeResourceTypeIndex. We keep this after
+  // instantiation because we need them for brand checks.
+  using HostResourceTypeVector =
+      GCVector<ComponentHostResourceType, 0, SystemAllocPolicy>;
+  HostResourceTypeVector hostResourceTypes_;
 
   // The guest resource class record for each defined resource type in this
   // component. Indexed by RuntimeResourceTypeIndex.
@@ -1678,6 +1698,11 @@ class ComponentInstance {
       JSContext* cx, ComponentInstantiation& instantiation,
       const ComponentInlineExports& inlineExports,
       MutableHandleObject exportsObj);
+  // Set the JS constructor for an imported resource type, and pick how it will
+  // be brand checked.
+  [[nodiscard]] bool setHostResourceCtor(JSContext* cx,
+                                         RuntimeResourceTypeIndex rt,
+                                         HandleObject ctor);
 
   // Create a lifted function for a component func defined in this component,
   // which takes its first parameter as its receiver if `isMethod`.
@@ -1739,7 +1764,7 @@ class ComponentInstance {
   // The JS constructor of an imported resource type, or null for a resource
   // type defined by the component.
   JSObject* hostResourceCtor(RuntimeResourceTypeIndex rt) const {
-    return hostResourceCtors_[rt.index];
+    return hostResourceTypes_[rt.index].ctor;
   }
   // Check if a JS value is a host resource type.
   [[nodiscard]] bool isHostResource(JSContext* cx, RuntimeResourceTypeIndex rt,

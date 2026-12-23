@@ -251,12 +251,50 @@ function branded(R, make = () => { throw new Error("unused"); }) {
   assertEq(identity(marker), marker);
   assertErrorMessage(() => identity(new H()), TypeError, /not a resource of the expected type/);
 
-  class C {}
-  const { identity: identityC } = branded(C);
+  function F() {}
+  const { identity: identityF } = branded(F);
   const value = {};
-  assertErrorMessage(() => identityC(value), TypeError, /not a resource of the expected type/);
-  Object.defineProperty(C, Symbol.hasInstance, { value: () => true });
-  assertEq(identityC(value), value);
+  assertErrorMessage(() => identityF(value), TypeError, /not a resource of the expected type/);
+  Object.defineProperty(F, Symbol.hasInstance, { value: () => true });
+  assertEq(identityF(value), value);
+}
+
+// A constructor with a non-writable, non-configurable prototype, as for a
+// class, still honors a Symbol.hasInstance that is changed after instantiation.
+{
+  class C {}
+  const { identity } = branded(C);
+  const value = {};
+  assertErrorMessage(() => identity(value), TypeError, /not a resource of the expected type/);
+  Object.setPrototypeOf(value, C.prototype);
+  assertEq(identity(value), value);
+  const viaProxy = Object.create(new Proxy(new C(), {}));
+  assertEq(identity(viaProxy), viaProxy);
+  assertErrorMessage(() => identity(new Proxy({}, {})), TypeError,
+                     /not a resource of the expected type/);
+
+  Object.defineProperty(C, Symbol.hasInstance, { value: () => false, configurable: true });
+  assertErrorMessage(() => identity(value), TypeError, /not a resource of the expected type/);
+  delete C[Symbol.hasInstance];
+  assertEq(identity(value), value);
+}
+
+// The same goes for a Symbol.hasInstance that a class comes to inherit.
+for (const shadow of [
+  (A, B, hasInstance) => Object.defineProperty(A, Symbol.hasInstance, hasInstance),
+  (A, B, hasInstance) => Object.setPrototypeOf(B, Object.create(Function.prototype,
+    { [Symbol.hasInstance]: hasInstance })),
+  (A, B, hasInstance) => Object.setPrototypeOf(B, new Proxy(Object.create(Function.prototype), {
+    get: (target, key) => key === Symbol.hasInstance ? hasInstance.value : target[key],
+  })),
+]) {
+  class A {}
+  class B extends A {}
+  const { identity } = branded(B);
+  const value = new B();
+  assertEq(identity(value), value);
+  shadow(A, B, { value: () => false });
+  assertErrorMessage(() => identity(value), TypeError, /not a resource of the expected type/);
 }
 
 // An arrow function links, but has no prototype so nothing passes.

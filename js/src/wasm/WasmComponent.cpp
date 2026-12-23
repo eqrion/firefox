@@ -2074,11 +2074,18 @@ void ComponentInstance::tracePrivate(JSTracer* trc) {
   TraceEdge(trc, &liftCallEnteredGuestGlobal_, "entered guest global");
   TraceEdge(trc, &mayLeaveGlobal_, "may leave global");
   handles_.trace(trc);
-  hostResourceCtors_.trace(trc);
+  hostResourceTypes_.trace(trc);
   guestResourceClasses_.trace(trc);
   for (ComponentCallScope& scope : callScopes_) {
     scope.trace(trc);
   }
+}
+
+void ComponentHostResourceType::trace(JSTracer* trc) {
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &ctor,
+                                          "host resource constructor");
+  JS::GCPolicy<HeapPtr<JSObject*>>::trace(trc, &proto,
+                                          "host resource prototype");
 }
 
 void ComponentGuestResourceClass::trace(JSTracer* trc) {
@@ -2533,11 +2540,110 @@ bool ComponentInstance::dropGuestResource(JSContext* cx,
   return true;
 }
 
+// Checks if we can use the BrandCheckPrototype fast path.
+static bool HasDefaultInstanceOf(JSContext* cx, HandleObject ctor,
+                                 MutableHandleObject proto) {
+  proto.set(nullptr);
+
+  // The `ctor` must be a JS function object.
+  if (!ctor->is<JSFunction>()) {
+    return true;
+  }
+
+  // `ctor.prototype` must not be able to change.
+  RootedId prototypeId(cx, NameToId(cx->names().prototype));
+  Rooted<mozilla::Maybe<PropertyDescriptor>> desc(cx);
+  if (!GetOwnPropertyDescriptor(cx, ctor, prototypeId, &desc)) {
+    return false;
+  }
+  if (desc.isNothing() || !desc->isDataDescriptor() || desc->writable() ||
+      desc->configurable() || !desc->value().isObject()) {
+    return true;
+  }
+
+  // We guard against `HasDefaultHasInstance` at runtime. There's no way to
+  // ensure it at link time.
+  proto.set(&desc->value().toObject());
+  return true;
+}
+
+// Whether `instanceof ctor` would use the default Symbol.hasInstance
+// from Function.prototype. If so, we can just check for a prototype and skip
+// the full InstanceOfOperator.
+static bool HasDefaultHasInstance(JSContext* cx, JSObject* ctor) {
+  NativeObject* holder;
+  PropertyResult hasInstance;
+  return LookupPropertyPure(
+             cx, ctor, PropertyKey::Symbol(cx->wellKnownSymbols().hasInstance),
+             &holder, &hasInstance) &&
+         hasInstance.isNativeProperty() &&
+         holder == &cx->global()->getPrototype(JSProto_Function);
+}
+
+// Fast path `instanceof ctor` when `HasDefaultInstanceOf(ctor)` is true.
+static bool BrandCheckPrototype(JSContext* cx,
+                                ComponentHostResourceType hostType,
+                                HandleValue value, bool* result) {
+  // Symbol.hasInstance can be redefined at any time, so check it each time.
+  if (!HasDefaultHasInstance(cx, hostType.ctor)) {
+    RootedObject ctor(cx, hostType.ctor);
+    return InstanceofOperator(cx, ctor, value, result);
+  }
+
+  *result = false;
+  if (!value.isObject()) {
+    return true;
+  }
+
+  // Walk as much of the prototype chain as we can without side effects.
+  JSObject* obj = &value.toObject();
+  while (obj->hasStaticPrototype()) {
+    obj = obj->staticPrototype();
+    if (!obj) {
+      return true;
+    }
+    if (obj == hostType.proto) {
+      *result = true;
+      return true;
+    }
+  }
+
+  // We found a proxy, use the generic path for the rest of the chain.
+  RootedObject proto(cx, hostType.proto);
+  return IsPrototypeOf(cx, proto, obj, result);
+}
+
+bool ComponentInstance::setHostResourceCtor(JSContext* cx,
+                                            RuntimeResourceTypeIndex rt,
+                                            HandleObject ctor) {
+  RootedObject proto(cx);
+  if (!HasDefaultInstanceOf(cx, ctor, &proto)) {
+    return false;
+  }
+  ComponentHostResourceType& hostType = hostResourceTypes_[rt.index];
+  hostType.ctor = ctor;
+  hostType.proto = proto;
+  hostType.brand = proto ? ComponentHostResourceType::Brand::Prototype
+                         : ComponentHostResourceType::Brand::Instanceof;
+  return true;
+}
+
 bool ComponentInstance::isHostResource(JSContext* cx,
                                        RuntimeResourceTypeIndex rt,
                                        HandleValue value, bool* result) const {
-  RootedObject ctor(cx, hostResourceCtor(rt));
-  return InstanceofOperator(cx, ctor, value, result);
+  using Brand = ComponentHostResourceType::Brand;
+
+  const ComponentHostResourceType& hostType = hostResourceTypes_[rt.index];
+  MOZ_ASSERT(hostType.ctor);
+  switch (hostType.brand) {
+    case Brand::Prototype:
+      return BrandCheckPrototype(cx, hostType, value, result);
+    case Brand::Instanceof: {
+      RootedObject ctor(cx, hostType.ctor);
+      return InstanceofOperator(cx, ctor, value, result);
+    }
+  }
+  MOZ_CRASH("unexpected brand");
 }
 
 bool ComponentInstance::isGuestResource(RuntimeResourceTypeIndex rt,
@@ -2560,7 +2666,7 @@ bool ComponentInstance::readImports(JSContext* cx,
   JS::RootedVector<JSObject*>& importValues = instantiation.importValues;
   size_t numResourceTypes = component_->runtimeResourceTypes().length();
   if (!importValues.resize(component_->imports().length()) ||
-      !hostResourceCtors_.resize(numResourceTypes) ||
+      !hostResourceTypes_.resize(numResourceTypes) ||
       !guestResourceClasses_.resize(numResourceTypes)) {
     ReportOutOfMemory(cx);
     return false;
@@ -2649,8 +2755,7 @@ bool ComponentInstance::readImport(JSContext* cx, ImportScope& scope,
                                   JSMSG_WASM_COMPONENT_RESOURCE_CLASS_IMPORT);
         return false;
       }
-      hostResourceCtors_[rt.index] = ctor;
-      return true;
+      return setHostResourceCtor(cx, rt, ctor);
     }
     case ComponentSort::Instance: {
       if (!readValue(scope.object)) {
