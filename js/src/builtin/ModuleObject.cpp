@@ -1022,12 +1022,17 @@ static bool AbstractModuleSource_toStringTagGetter(JSContext* cx, unsigned argc,
   JSObject* obj = &args.thisv().toObject();
 
   // Step 3. Let module be HostGetModuleSourceModuleRecord(O).
-  // Note: We currently only support source phase imports for wasm modules,
-  // and this is the only place HostGetModuleSourceModuleRecord is used in
-  // the specification. Rather than implement the full specification
+  // Note: We currently only support source phase imports for wasm modules and
+  // components, and this is the only place HostGetModuleSourceModuleRecord is
+  // used in the specification. Rather than implement the full specification
   // (https://webassembly.github.io/esm-integration/js-api/index.html#hostgetmodulesourcemodulerecord),
-  // we just check the object type and then return "WebAssembly.Module".
-  if (!obj->is<WasmModuleObject>()) {
+  // we just check the object type and then return its class name, such as
+  // "WebAssembly.Module".
+  bool isModuleSource = obj->is<WasmModuleObject>();
+#ifdef ENABLE_WASM_COMPONENTS
+  isModuleSource = isModuleSource || obj->is<WasmComponentObject>();
+#endif
+  if (!isModuleSource) {
     // Step 4. If module is not-a-source, return undefined.
     args.rval().setUndefined();
     return true;
@@ -1035,8 +1040,8 @@ static bool AbstractModuleSource_toStringTagGetter(JSContext* cx, unsigned argc,
 
   // Step 5. Let name be module.GetModuleSourceKind().
   // https://webassembly.github.io/esm-integration/js-api/index.html#get-module-source-kind
-  JSAtom* name = Atomize(cx, WasmModuleObject::class_.name,
-                         strlen(WasmModuleObject::class_.name));
+  const char* className = obj->getClass()->name;
+  JSAtom* name = Atomize(cx, className, strlen(className));
   if (!name) {
     return false;
   }
